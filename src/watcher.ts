@@ -296,6 +296,9 @@ export class FileWatcher {
     if (entry.watchAllFiles) {
       if (filename === null) {
         this.queueChange(dir);
+      } else if (isWatchedDirSelfEvent(dir, filename)) {
+        // macOS FSEvents reports metadata changes of the watched directory itself under its own
+        // basename; the real child event arrives separately, so this one carries no information.
       } else if (!isIgnoredSkillEntry(filename)) {
         this.queueChange(path.join(dir, filename));
       }
@@ -353,4 +356,12 @@ export class FileWatcher {
       }
     }, this.debounceMs);
   }
+}
+
+/**
+ * True when an `fs.watch` event names the watched directory itself rather than a child entry
+ * (FSEvents emits these on macOS when the directory's mtime changes).
+ */
+function isWatchedDirSelfEvent(dir: string, filename: string): boolean {
+  return filename === path.basename(dir) && !fs.existsSync(path.join(dir, filename));
 }
