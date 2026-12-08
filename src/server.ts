@@ -176,6 +176,7 @@ export class DaemonServer {
   private refreshWatchedPaths(): void {
     if (!this.watcher) return;
     this.watcher.updatePaths(this.engine.getWatchedTargetPaths());
+    this.watcher.updateWatchedDirectories(this.engine.getWatchedSkillDirectories());
   }
 
   private resetPollTimer(): void {
@@ -327,6 +328,15 @@ export class DaemonServer {
     if (method === "GET" && pathname === "/api/skills/doc") {
       const locationId = parsedUrl.searchParams.get("locationId") ?? "";
       const name = parsedUrl.searchParams.get("name") ?? "";
+      if (locationId === "cloud") {
+        const content = this.engine.readCloudSkillDocument(name);
+        if (content === null) {
+          this.sendJson(res, 404, { error: "Cloud skill document not found." });
+          return;
+        }
+        this.sendJson(res, 200, { content });
+        return;
+      }
       const overview = this.engine.getSkillsOverview();
       const skill = overview.skills.find((s) => s.name === name);
       const install = skill?.installations[locationId];
@@ -519,6 +529,42 @@ export class DaemonServer {
         targetLocationIds: body.targetLocationIds,
       });
       this.sendJson(res, 200, { ok: true, ...synced });
+      return;
+    }
+
+    // POST /api/skills/cloud
+    if (method === "POST" && pathname === "/api/skills/cloud") {
+      const body = await this.readJsonBody<{
+        skillName?: string;
+        enabled?: boolean;
+        sourceLocationId?: string;
+        syncNow?: boolean;
+      }>(req);
+      if (!body.skillName || typeof body.enabled !== "boolean") {
+        this.sendJson(res, 400, { error: "Missing 'skillName' or boolean 'enabled'." });
+        return;
+      }
+      if (body.enabled) {
+        await this.engine.enableSkillCloudSync({
+          skillName: body.skillName,
+          sourceLocationId: body.sourceLocationId,
+        });
+      } else {
+        this.engine.disableSkillCloudSync(body.skillName);
+      }
+      this.refreshWatchedPaths();
+      let syncResult = null;
+      if (this.engine.getConfig().repository) {
+        if (body.syncNow) {
+          syncResult = await this.engine.sync();
+          this.refreshWatchedPaths();
+        } else if (this.engine.getConfig().automaticSync) {
+          this.scheduleSync(300);
+        }
+      }
+      const overview = this.engine.getSkillsOverview();
+      const status = await this.engine.getStatusPayload({ includeDiscovery: false });
+      this.sendJson(res, 200, { ok: true, overview, status, syncResult });
       return;
     }
 

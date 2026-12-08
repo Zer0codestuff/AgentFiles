@@ -6,21 +6,26 @@ import {
   isValidAgentKey,
   loadAgentRegistry,
   renderedFileNameForAgent,
+  resolveCompanionSkillsDirectories,
   resolveGlobalInstructionPath,
   resolveGlobalSymlinkPaths,
+  resolveSkillsDirectory,
 } from "./agents.js";
 import {
   discoverGitRepos,
   ensureGitHubPrivateRepo,
   ensureRepoCloned,
   fetchOrigin,
+  getFileModeAtRef,
   getLocalHeadSha,
   getMergeBase,
   getOriginRemote,
   getRemoteHeadSha,
+  isBinaryBuffer,
   listFilesAtRef,
   normalizeRemoteUrl,
   pushOrigin,
+  readBufferAtRef,
   readFileAtRef,
   resetHardToRef,
   runGit,
@@ -41,7 +46,25 @@ import {
   sha256,
   writeJsonFile,
 } from "./paths.js";
-import { getSkillLocations, scanSkills, syncSkill } from "./skills.js";
+import {
+  MAX_SYNCED_SKILL_FILE_BYTES,
+  SHARED_SKILL_LOCATION_ID,
+  atomicWriteBuffer,
+  backupSkillDirectory,
+  ensureSkillSymlink,
+  getSkillLocations,
+  hashSkillDirectory,
+  isIgnoredSkillEntry,
+  isSkillNameValid,
+  listSkillSubdirectories,
+  mirrorSkillDirectory,
+  parseSkillDescription,
+  readSkillDocument,
+  readSkillTreeFiles,
+  scanSkills,
+  syncSkill,
+  validateSkillName,
+} from "./skills.js";
 import {
   applyConflictResolutions,
   buildLineDiff,
@@ -94,6 +117,7 @@ function emptyState(): LocalSyncState {
     lastRemoteSha: null,
     lastError: null,
     lastRendered: {},
+    lastSyncedSkills: {},
     conflicts: [],
     recentEvents: [],
   };
@@ -111,6 +135,17 @@ function normalizeNewlines(text: string): string {
   return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 }
 
+function isRepoSkillPath(repoPath: string): boolean {
+  if (!repoPath.startsWith("skills/")) return false;
+  const parts = repoPath.split("/");
+  if (parts.length < 3) return false;
+  const skillName = parts[1] ?? "";
+  if (!isSkillNameValid(skillName)) return false;
+  return parts
+    .slice(2)
+    .every((seg) => seg.length > 0 && seg !== "." && seg !== ".." && !isIgnoredSkillEntry(seg));
+}
+
 function isRepoSourcePath(repoPath: string): boolean {
   if (repoPath === "manifest.json") return true;
   if (repoPath === "global/base.md") return true;
@@ -120,6 +155,7 @@ function isRepoSourcePath(repoPath: string): boolean {
     if (parts.length === 3 && (parts[2] === "meta.json" || parts[2] === "base.md")) return true;
     if (parts.length === 4 && parts[2] === "overrides" && parts[3]?.endsWith(".md")) return true;
   }
+  if (isRepoSkillPath(repoPath)) return true;
   return false;
 }
 
@@ -128,7 +164,21 @@ function workspaceIdForRepoPath(repoPath: string): string {
     const slug = repoPath.split("/")[1] ?? "";
     return `project:${slug}`;
   }
+  if (repoPath.startsWith("skills/")) {
+    const skillName = repoPath.split("/")[1] ?? "";
+    return `skill:${skillName}`;
+  }
   return "global";
+}
+
+function buffersEqual(a: Buffer | null, b: Buffer | null): boolean {
+  if (a === null && b === null) return true;
+  if (a === null || b === null) return false;
+  return a.equals(b);
+}
+
+function isExecutableMode(mode: number | null | undefined): boolean {
+  return Boolean(mode !== null && mode !== undefined && (mode & 0o111) !== 0);
 }
 
 function isSafeRelativeRepoPath(repoPath: string): boolean {
@@ -209,6 +259,7 @@ export class SyncEngine {
       ...loaded,
       schemaVersion: 2,
       lastRendered: loaded.lastRendered ?? {},
+      lastSyncedSkills: loaded.lastSyncedSkills ?? {},
       conflicts: Array.isArray(loaded.conflicts) ? loaded.conflicts : [],
       recentEvents: Array.isArray(loaded.recentEvents) ? loaded.recentEvents : [],
     };
@@ -266,6 +317,77 @@ export class SyncEngine {
     if (fs.existsSync(full)) {
       fs.unlinkSync(full);
     }
+  }
+
+  private writeRepoBuffer(relPath: string, data: Buffer, mode = 0o644): void {
+    atomicWriteBuffer(this.repoFilePath(relPath), data, mode);
+  }
+
+  private deleteRepoFileAndPrune(relPath: string): void {
+    const full = this.repoFilePath(relPath);
+    if (fs.existsSync(full)) {
+      fs.unlinkSync(full);
+    }
+    const repoRoot = path.resolve(this.paths.repoDir);
+    let parent = path.dirname(full);
+    while (path.resolve(parent) !== repoRoot && path.resolve(parent).startsWith(`${repoRoot}${path.sep}`)) {
+      try {
+        if (fs.readdirSync(parent).length === 0) {
+          fs.rmdirSync(parent);
+          parent = path.dirname(parent);
+        } else {
+          break;
+        }
+      } catch {
+        break;
+      }
+    }
+  }
+
+  private repoSkillDir(skillName: string): string {
+    validateSkillName(skillName);
+    return path.join(this.paths.repoDir, "skills", skillName);
+  }
+
+  public listRepoSyncedSkills(): string[] {
+    const skillsRoot = path.join(this.paths.repoDir, "skills");
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(skillsRoot, { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    const names: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !isSkillNameValid(entry.name)) continue;
+      const docPath = path.join(skillsRoot, entry.name, "SKILL.md");
+      if (fs.existsSync(docPath) && fs.statSync(docPath).isFile()) {
+        names.push(entry.name);
+      }
+    }
+    return names.sort();
+  }
+
+  private getRepoSyncedSkillsMap(): Map<string, { digest: string; summary: string }> {
+    const map = new Map<string, { digest: string; summary: string }>();
+    for (const name of this.listRepoSyncedSkills()) {
+      const dir = this.repoSkillDir(name);
+      try {
+        const { digest } = hashSkillDirectory(dir);
+        const summary = parseSkillDescription(readSkillDocument(dir));
+        map.set(name, { digest, summary });
+      } catch {
+        // Ignore unreadable repo skill entry.
+      }
+    }
+    return map;
+  }
+
+  public readCloudSkillDocument(skillName: string): string | null {
+    validateSkillName(skillName);
+    const dir = this.repoSkillDir(skillName);
+    const docPath = path.join(dir, "SKILL.md");
+    return readTextIfExists(docPath);
   }
 
   private loadManifest(): SyncManifest {
@@ -1033,6 +1155,592 @@ export class SyncEngine {
     return { ingested, updated };
   }
 
+  // MARK: Cross-Machine Skill Sync
+
+  private collectLocalSkillCopies(skillName: string): Array<{
+    realPath: string;
+    locationIds: string[];
+    digest: string;
+    fileDigests: Record<string, string>;
+  }> {
+    const locations = getSkillLocations(this.registry, this.paths.homeDir);
+    const byRealPath = new Map<string, string[]>();
+
+    for (const loc of locations) {
+      if (loc.id !== SHARED_SKILL_LOCATION_ID && !loc.available) continue;
+      const dirs = [loc.directory, ...(loc.companionDirectories ?? [])];
+      for (const dir of dirs) {
+        const candidate = path.join(dir, skillName);
+        let realPath: string;
+        try {
+          realPath = fs.realpathSync(candidate);
+          if (!fs.statSync(realPath).isDirectory()) continue;
+          const docStat = fs.statSync(path.join(realPath, "SKILL.md"));
+          if (!docStat.isFile()) continue;
+        } catch {
+          continue;
+        }
+        const ids = byRealPath.get(realPath) ?? [];
+        if (!ids.includes(loc.id)) {
+          ids.push(loc.id);
+        }
+        byRealPath.set(realPath, ids);
+      }
+    }
+
+    const copies: Array<{
+      realPath: string;
+      locationIds: string[];
+      digest: string;
+      fileDigests: Record<string, string>;
+    }> = [];
+    for (const [realPath, locationIds] of byRealPath.entries()) {
+      const { digest, fileDigests } = hashSkillDirectory(realPath);
+      copies.push({ realPath, locationIds, digest, fileDigests });
+    }
+    return copies;
+  }
+
+  private raiseSkillTreeConflicts(args: {
+    skillName: string;
+    source: ConflictRecord["source"];
+    baseDir: string | null;
+    localDir: string;
+    remoteDir: string;
+  }): boolean {
+    const wsId = `skill:${args.skillName}`;
+    const baseFiles = args.baseDir ? readSkillTreeFiles(args.baseDir) : new Map();
+    const localFiles = readSkillTreeFiles(args.localDir);
+    const remoteFiles = readSkillTreeFiles(args.remoteDir);
+
+    const allRelPaths = Array.from(
+      new Set([...baseFiles.keys(), ...localFiles.keys(), ...remoteFiles.keys()]),
+    ).sort();
+
+    let createdConflict = false;
+    const now = new Date().toISOString();
+
+    for (const relPath of allRelPaths) {
+      const repoPath = `skills/${args.skillName}/${relPath}`;
+      const baseEntry = baseFiles.get(relPath);
+      const localEntry = localFiles.get(relPath);
+      const remoteEntry = remoteFiles.get(relPath);
+
+      const baseBuf: Buffer | null = baseEntry?.data ?? null;
+      const localBuf: Buffer | null = localEntry?.data ?? null;
+      const remoteBuf: Buffer | null = remoteEntry?.data ?? null;
+
+      if (buffersEqual(localBuf, remoteBuf)) {
+        continue;
+      }
+
+      const anyBinary =
+        (baseBuf !== null && isBinaryBuffer(baseBuf)) ||
+        (localBuf !== null && isBinaryBuffer(localBuf)) ||
+        (remoteBuf !== null && isBinaryBuffer(remoteBuf));
+
+      const fileMode = localEntry?.mode ?? remoteEntry?.mode ?? baseEntry?.mode ?? 0o644;
+
+      if (anyBinary) {
+        this.upsertConflict({
+          id: `${wsId}:${repoPath}`,
+          workspaceId: wsId,
+          repoPath,
+          source: args.source,
+          binary: true,
+          fileMode,
+          baseContent: baseBuf ? baseBuf.toString("base64") : "",
+          localContent: localBuf ? localBuf.toString("base64") : "",
+          remoteContent: remoteBuf ? remoteBuf.toString("base64") : "",
+          hunks: [
+            {
+              id: "conflict-1",
+              baseLines: [baseBuf ? `(binary ${baseBuf.length} bytes)` : "(absent)"],
+              localLines: [localBuf ? `(binary ${localBuf.length} bytes)` : "(absent)"],
+              remoteLines: [remoteBuf ? `(binary ${remoteBuf.length} bytes)` : "(absent)"],
+              startLine: 0,
+            },
+          ],
+          detectedAt: now,
+        });
+        createdConflict = true;
+        continue;
+      }
+
+      const baseText = baseBuf ? normalizeNewlines(baseBuf.toString("utf8")) : "";
+      const localText = localBuf ? normalizeNewlines(localBuf.toString("utf8")) : "";
+      const remoteText = remoteBuf ? normalizeNewlines(remoteBuf.toString("utf8")) : "";
+      const merge = mergeThreeWay(baseText, localText, remoteText);
+
+      if (args.baseDir !== null && !merge.hasConflict && localBuf !== null && remoteBuf !== null) {
+        this.writeRepoBuffer(repoPath, Buffer.from(merge.merged, "utf8"), fileMode);
+        continue;
+      }
+
+      this.upsertConflict({
+        id: `${wsId}:${repoPath}`,
+        workspaceId: wsId,
+        repoPath,
+        source: args.source,
+        fileMode,
+        baseContent: baseText,
+        localContent: localText,
+        remoteContent: remoteText,
+        hunks:
+          merge.hunks.length > 0
+            ? merge.hunks
+            : [
+                {
+                  id: "conflict-1",
+                  baseLines: baseText ? baseText.split("\n") : [],
+                  localLines: localText ? localText.split("\n") : [],
+                  remoteLines: remoteText ? remoteText.split("\n") : [],
+                  startLine: 0,
+                },
+              ],
+        detectedAt: now,
+      });
+      createdConflict = true;
+    }
+
+    return createdConflict;
+  }
+
+  /**
+   * Detects external disk edits to cloud-synced skills, mirrors clean edits back into
+   * `repo/skills/<name>/`, and propagates them to any sibling copies on this machine.
+   */
+  public async ingestExternalSkillEdits(): Promise<{ ingested: string[]; updated: string[] }> {
+    const ingested: string[] = [];
+    const updated: string[] = [];
+
+    if (!this.config.autoIngestExternalEdits) {
+      return { ingested, updated };
+    }
+
+    const syncedNames = this.listRepoSyncedSkills();
+    if (syncedNames.length === 0) {
+      return { ingested, updated };
+    }
+
+    for (const skillName of syncedNames) {
+      const wsId = `skill:${skillName}`;
+      if (this.hasActiveConflictForWorkspace(wsId)) continue;
+
+      const prevSnap = this.state.lastSyncedSkills[skillName];
+      if (!prevSnap) {
+        // Not baselined on this machine yet; applySyncedSkillsToDisk will reconcile safely.
+        continue;
+      }
+
+      const repoDir = this.repoSkillDir(skillName);
+      const repoHash = hashSkillDirectory(repoDir);
+      if (repoHash.digest !== prevSnap.digest) {
+        // Repo already has un-applied changes; let remote/apply handle it first.
+        continue;
+      }
+
+      const copies = this.collectLocalSkillCopies(skillName);
+      const modified = copies.filter((copy) => copy.digest !== prevSnap.digest);
+      if (modified.length === 0) continue;
+
+      // Deduplicate modified copies by digest in case two separate folders received the exact same edit.
+      const distinctModifiedDigests = new Set(modified.map((m) => m.digest));
+
+      if (distinctModifiedDigests.size === 1) {
+        const winner = modified[0]!;
+        mirrorSkillDirectory(winner.realPath, repoDir, {
+          maxFileBytes: MAX_SYNCED_SKILL_FILE_BYTES,
+        });
+        const newHash = hashSkillDirectory(repoDir);
+        const now = new Date().toISOString();
+        this.state.lastSyncedSkills[skillName] = {
+          name: skillName,
+          digest: newHash.digest,
+          fileDigests: newHash.fileDigests,
+          updatedAt: now,
+        };
+        ingested.push(wsId);
+
+        const propagated = await this.applySyncedSkillsToDisk({
+          onlySkillNames: [skillName],
+          forceOverwriteDifferentDisk: true,
+        });
+        updated.push(...propagated);
+        this.log("info", `Auto-ingested local edits to synced skill '${skillName}'.`);
+      } else {
+        // Multiple distinct real copies on disk diverged independently: attempt 3-way merge against repo base.
+        const first = modified[0]!;
+        const second = modified[1]!;
+        const hasConflict = this.raiseSkillTreeConflicts({
+          skillName,
+          source: "external-disk-divergence",
+          baseDir: repoDir,
+          localDir: first.realPath,
+          remoteDir: second.realPath,
+        });
+        if (hasConflict) {
+          this.log(
+            "warn",
+            `Conflicting external disk edits in skill '${skillName}' (${first.locationIds.join(",")} vs ${second.locationIds.join(",")}).`,
+          );
+        } else {
+          const newHash = hashSkillDirectory(repoDir);
+          this.state.lastSyncedSkills[skillName] = {
+            name: skillName,
+            digest: newHash.digest,
+            fileDigests: newHash.fileDigests,
+            updatedAt: new Date().toISOString(),
+          };
+          ingested.push(wsId);
+          const propagated = await this.applySyncedSkillsToDisk({
+            onlySkillNames: [skillName],
+            forceOverwriteDifferentDisk: true,
+          });
+          updated.push(...propagated);
+          this.log("info", `Auto-merged concurrent local edits in synced skill '${skillName}'.`);
+        }
+      }
+    }
+
+    if (ingested.length > 0 || updated.length > 0) {
+      this.saveState();
+    }
+
+    return { ingested, updated };
+  }
+
+  /**
+   * Installs and updates cloud-synced skills into `~/.agents/skills/<name>` and links them into
+   * all installed agents (including Antigravity `~/.gemini/config/skills` and companion dirs).
+   * Never silently overwrites differing pre-existing local skills without creating a conflict.
+   */
+  public async applySyncedSkillsToDisk(options?: {
+    onlySkillNames?: string[];
+    forceOverwriteDifferentDisk?: boolean;
+  }): Promise<string[]> {
+    const repoSkillNames = this.listRepoSyncedSkills();
+    const repoSkillSet = new Set(repoSkillNames);
+    const updated: string[] = [];
+
+    // Handle skills that were removed from cloud sync on another machine without deleting local copies.
+    if (!options?.onlySkillNames) {
+      for (const prevName of Object.keys(this.state.lastSyncedSkills)) {
+        if (!repoSkillSet.has(prevName)) {
+          delete this.state.lastSyncedSkills[prevName];
+          const wsId = `skill:${prevName}`;
+          this.state.conflicts = this.state.conflicts.filter((c) => c.workspaceId !== wsId);
+          this.log(
+            "info",
+            `Skill '${prevName}' was removed from cloud sync; local files preserved.`,
+          );
+        }
+      }
+    }
+
+    const targets = options?.onlySkillNames
+      ? repoSkillNames.filter((name) => options.onlySkillNames!.includes(name))
+      : repoSkillNames;
+
+    if (targets.length === 0) {
+      return updated;
+    }
+
+    const now = new Date().toISOString();
+
+    await this.withSuppressedWritesFn(async () => {
+      for (const skillName of targets) {
+        const wsId = `skill:${skillName}`;
+        if (this.hasActiveConflictForWorkspace(wsId) && !options?.forceOverwriteDifferentDisk) {
+          continue;
+        }
+
+        const repoDir = this.repoSkillDir(skillName);
+        const repoHash = hashSkillDirectory(repoDir);
+        const prevSnap = this.state.lastSyncedSkills[skillName];
+        const sharedSkillDir = path.join(this.paths.homeDir, ".agents", "skills", skillName);
+        let skillChangedOnDisk = false;
+        let raisedConflict = false;
+
+        // Step 1: Reconcile canonical ~/.agents/skills/<name> directory.
+        let sharedRealPath: string | null = null;
+        try {
+          const resolved = fs.realpathSync(sharedSkillDir);
+          if (fs.statSync(resolved).isDirectory()) {
+            sharedRealPath = resolved;
+          }
+        } catch {
+          sharedRealPath = null;
+        }
+
+        if (sharedRealPath === null) {
+          // Before installing fresh into shared, check if an installed agent already has a differing local copy.
+          if (!prevSnap && !options?.forceOverwriteDifferentDisk) {
+            const existingCopies = this.collectLocalSkillCopies(skillName);
+            const differing = existingCopies.find((c) => c.digest !== repoHash.digest);
+            if (differing) {
+              this.raiseSkillTreeConflicts({
+                skillName,
+                source: "local-vs-remote",
+                baseDir: null,
+                localDir: differing.realPath,
+                remoteDir: repoDir,
+              });
+              this.log(
+                "warn",
+                `Existing local skill '${skillName}' differs from cloud copy. Review the conflict before applying.`,
+              );
+              continue;
+            }
+          }
+
+          // Remove any dangling symlink at sharedSkillDir before creating the canonical folder.
+          try {
+            if (fs.lstatSync(sharedSkillDir).isSymbolicLink()) {
+              fs.unlinkSync(sharedSkillDir);
+            }
+          } catch {
+            // Absent.
+          }
+
+          mirrorSkillDirectory(repoDir, sharedSkillDir);
+          sharedRealPath = fs.realpathSync(sharedSkillDir);
+          skillChangedOnDisk = true;
+        } else {
+          const sharedHash = hashSkillDirectory(sharedRealPath);
+          if (sharedHash.digest !== repoHash.digest) {
+            const safeToOverwrite =
+              Boolean(options?.forceOverwriteDifferentDisk) ||
+              (prevSnap !== undefined && sharedHash.digest === prevSnap.digest);
+
+            if (!safeToOverwrite) {
+              if (!prevSnap) {
+                this.raiseSkillTreeConflicts({
+                  skillName,
+                  source: "local-vs-remote",
+                  baseDir: null,
+                  localDir: sharedRealPath,
+                  remoteDir: repoDir,
+                });
+                this.log(
+                  "warn",
+                  `Existing local skill '${skillName}' differs from cloud copy. Review the conflict before applying.`,
+                );
+              }
+              continue;
+            }
+
+            const backupSubdir = path.join(this.paths.skillBackupsDir, skillName, "shared");
+            backupSkillDirectory(sharedRealPath, backupSubdir, this.config.retainedBackups);
+            mirrorSkillDirectory(repoDir, sharedRealPath);
+            skillChangedOnDisk = true;
+          }
+        }
+
+        // Step 2: Ensure every installed agent links to (or mirrors) the synced skill.
+        for (const agent of this.registry) {
+          if (!isAgentInstalled(agent, this.paths.homeDir)) continue;
+          const primaryDir = resolveSkillsDirectory(agent, this.paths.homeDir);
+          if (!primaryDir) continue;
+
+          const allAgentDirs = [
+            primaryDir,
+            ...resolveCompanionSkillsDirectories(agent, this.paths.homeDir),
+          ];
+
+          for (const dir of allAgentDirs) {
+            const entryPath = path.join(dir, skillName);
+            const linkOutcome = ensureSkillSymlink(entryPath, sharedSkillDir);
+            if (linkOutcome === "created") {
+              skillChangedOnDisk = true;
+              continue;
+            }
+            if (linkOutcome === "already-linked") {
+              continue;
+            }
+
+            // Existing real directory or active symlink pointing elsewhere.
+            let entryReal: string;
+            try {
+              entryReal = fs.realpathSync(entryPath);
+              if (!fs.statSync(entryReal).isDirectory()) continue;
+            } catch {
+              continue;
+            }
+            if (entryReal === sharedRealPath) continue;
+
+            const entryHash = hashSkillDirectory(entryReal);
+            if (entryHash.digest === repoHash.digest) continue;
+
+            const safeToOverwrite =
+              Boolean(options?.forceOverwriteDifferentDisk) ||
+              (prevSnap !== undefined && entryHash.digest === prevSnap.digest);
+
+            if (!safeToOverwrite) {
+              if (!prevSnap) {
+                this.raiseSkillTreeConflicts({
+                  skillName,
+                  source: "local-vs-remote",
+                  baseDir: null,
+                  localDir: entryReal,
+                  remoteDir: repoDir,
+                });
+                this.log(
+                  "warn",
+                  `Existing ${agent.title} copy of skill '${skillName}' differs from cloud copy. Review the conflict before applying.`,
+                );
+                raisedConflict = true;
+              }
+              continue;
+            }
+
+            const backupSubdir = path.join(this.paths.skillBackupsDir, skillName, agent.key);
+            backupSkillDirectory(entryReal, backupSubdir, this.config.retainedBackups);
+            mirrorSkillDirectory(repoDir, entryReal);
+            skillChangedOnDisk = true;
+          }
+        }
+
+        if (!raisedConflict) {
+          this.state.lastSyncedSkills[skillName] = {
+            name: skillName,
+            digest: repoHash.digest,
+            fileDigests: repoHash.fileDigests,
+            updatedAt: now,
+          };
+        }
+
+        if (skillChangedOnDisk) {
+          updated.push(wsId);
+        }
+      }
+    });
+
+    return updated;
+  }
+
+  /**
+   * Enables cross-machine Git sync for a local skill, mirrors it into `repo/skills/<name>/`,
+   * ensures canonical `~/.agents/skills/<name>` exists, and links it across all installed agents.
+   */
+  public async enableSkillCloudSync(args: {
+    skillName: string;
+    sourceLocationId?: string;
+  }): Promise<{ skillName: string; sourceLocationId: string; updatedTargets: string[] }> {
+    validateSkillName(args.skillName);
+    this.ensureLocalStorageReady();
+    this.reloadRegistry();
+
+    if (this.readRepoFile("manifest.json") === null) {
+      this.initializeLocalFromDisk();
+    }
+
+    const overview = this.getSkillsOverview();
+    const record = overview.skills.find((s) => s.name === args.skillName);
+    if (!record || Object.keys(record.installations).length === 0) {
+      throw new Error(`Local skill "${args.skillName}" not found.`);
+    }
+
+    let chosenSourceId = args.sourceLocationId;
+    if (!chosenSourceId) {
+      if (record.installations[SHARED_SKILL_LOCATION_ID]) {
+        chosenSourceId = SHARED_SKILL_LOCATION_ID;
+      } else if (record.variantCount === 1) {
+        chosenSourceId = Object.keys(record.installations)[0];
+      } else {
+        throw new Error(
+          `Skill "${args.skillName}" has ${record.variantCount} differing local copies (${Object.keys(record.installations).join(", ")}). Specify --from <location> to choose which copy to sync.`,
+        );
+      }
+    }
+
+    const sourceInstall = chosenSourceId ? record.installations[chosenSourceId] : undefined;
+    if (!sourceInstall || !chosenSourceId) {
+      throw new Error(
+        `Skill "${args.skillName}" is not installed in location "${args.sourceLocationId ?? ""}".`,
+      );
+    }
+
+    const destRepoDir = this.repoSkillDir(args.skillName);
+    mirrorSkillDirectory(sourceInstall.resolvedPath, destRepoDir, {
+      maxFileBytes: MAX_SYNCED_SKILL_FILE_BYTES,
+    });
+
+    const updatedTargets = await this.applySyncedSkillsToDisk({
+      onlySkillNames: [args.skillName],
+      forceOverwriteDifferentDisk: true,
+    });
+
+    this.saveState();
+    this.log(
+      "info",
+      `Enabled cross-machine sync for skill '${args.skillName}' from ${chosenSourceId}.`,
+    );
+    this.emitStatus();
+
+    return { skillName: args.skillName, sourceLocationId: chosenSourceId, updatedTargets };
+  }
+
+  /**
+   * Disables cross-machine Git sync for a skill (removes `repo/skills/<name>/` while keeping
+   * all local disk copies and symlinks untouched).
+   */
+  public disableSkillCloudSync(skillName: string): void {
+    validateSkillName(skillName);
+    const repoDir = this.repoSkillDir(skillName);
+    if (fs.existsSync(repoDir)) {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+      const skillsRoot = path.join(this.paths.repoDir, "skills");
+      try {
+        if (fs.existsSync(skillsRoot) && fs.readdirSync(skillsRoot).length === 0) {
+          fs.rmdirSync(skillsRoot);
+        }
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
+
+    delete this.state.lastSyncedSkills[skillName];
+    const wsId = `skill:${skillName}`;
+    this.state.conflicts = this.state.conflicts.filter((c) => c.workspaceId !== wsId);
+
+    this.saveState();
+    this.log(
+      "info",
+      `Disabled cross-machine sync for skill '${skillName}' (local files preserved).`,
+    );
+    this.emitStatus();
+  }
+
+  private async commitRepoChanges(): Promise<boolean> {
+    const statusRes = await runGit(this.paths.repoDir, ["status", "--porcelain", "-uall"]);
+    const lines = statusRes.stdout
+      .split("\n")
+      .map((l) => l.trimEnd())
+      .filter((l) => l.length > 0);
+    if (lines.length === 0) return false;
+
+    let touchesSkills = false;
+    let touchesInstructions = false;
+    for (const line of lines) {
+      const filePath = line.slice(3).replace(/^"/, "").replace(/"$/, "");
+      if (filePath.startsWith("skills/")) {
+        touchesSkills = true;
+      } else {
+        touchesInstructions = true;
+      }
+    }
+
+    const message =
+      touchesSkills && touchesInstructions
+        ? "Sync instruction files and skills"
+        : touchesSkills
+          ? "Sync skills"
+          : "Sync instruction files";
+
+    return await stageAllAndCommit(this.paths.repoDir, message);
+  }
+
   // MARK: Full Bidirectional Git Sync
 
   public async sync(): Promise<SyncResult> {
@@ -1073,9 +1781,11 @@ export class SyncEngine {
           this.initializeLocalFromDisk();
         }
         const localIngest = await this.ingestExternalEdits();
-        result.ingestedTargets = localIngest.ingested;
-        result.updatedTargets = localIngest.updated;
-        result.changed = localIngest.ingested.length > 0 || localIngest.updated.length > 0;
+        const skillIngest = await this.ingestExternalSkillEdits();
+        result.ingestedTargets = [...localIngest.ingested, ...skillIngest.ingested];
+        result.updatedTargets = [...localIngest.updated, ...skillIngest.updated];
+        result.changed =
+          result.ingestedTargets.length > 0 || result.updatedTargets.length > 0;
         result.conflicts = this.state.conflicts;
         this.saveState();
         return result;
@@ -1099,18 +1809,19 @@ export class SyncEngine {
         this.initializeLocalFromDisk();
       }
 
-      // Step 1: Ingest unambiguous external disk edits.
+      // Step 1: Ingest unambiguous external disk edits (instructions + synced skills).
       const ingested = await this.ingestExternalEdits();
       result.ingestedTargets.push(...ingested.ingested);
       result.updatedTargets.push(...ingested.updated);
 
+      const skillIngest = await this.ingestExternalSkillEdits();
+      result.ingestedTargets.push(...skillIngest.ingested);
+      result.updatedTargets.push(...skillIngest.updated);
+
       // Step 2: Rebuild rendered exports and commit any local source changes.
       const manifestBeforePush = this.loadManifest();
       this.rebuildRenderedExports(manifestBeforePush);
-      const committedLocal = await stageAllAndCommit(
-        this.paths.repoDir,
-        "Sync instruction files",
-      );
+      const committedLocal = await this.commitRepoChanges();
 
       // Step 3: Fast remote HEAD check via git ls-remote.
       const branch = this.config.branch;
@@ -1127,13 +1838,15 @@ export class SyncEngine {
           this.state.lastRemoteSha = localSha;
         }
       } else if (localSha === remoteSha) {
-        // Already completely in sync with remote HEAD; still ensure newly installed agents get files!
+        // Already completely in sync with remote HEAD; still ensure newly installed agents get files & skills!
         this.state.lastRemoteSha = remoteSha;
         const manifest = this.loadManifest();
         for (const wsId of this.allActiveWorkspaceIds(manifest)) {
           const applied = await this.applyWorkspaceToDisk(wsId, manifest);
           result.updatedTargets.push(...applied);
         }
+        const appliedSkills = await this.applySyncedSkillsToDisk();
+        result.updatedTargets.push(...appliedSkills);
       } else {
         // Remote and local differ -> fetch and run clean file-level 3-way merge.
         const remoteOutcome = await this.reconcileWithRemote(branch, 0);
@@ -1200,6 +1913,8 @@ export class SyncEngine {
         const applied = await this.applyWorkspaceToDisk(wsId, manifest);
         updatedTargets.push(...applied);
       }
+      const appliedSkills = await this.applySyncedSkillsToDisk();
+      updatedTargets.push(...appliedSkills);
       this.log("info", `Pulled updates from remote (${remoteHead.slice(0, 7)}).`);
       return { pulled, pushed, updatedTargets };
     }
@@ -1210,6 +1925,8 @@ export class SyncEngine {
       if (pushRes.ok) {
         pushed = true;
         this.state.lastRemoteSha = localHead;
+        const appliedSkills = await this.applySyncedSkillsToDisk();
+        updatedTargets.push(...appliedSkills);
         this.log("info", `Pushed local updates (${localHead.slice(0, 7)}).`);
         return { pulled, pushed, updatedTargets };
       }
@@ -1229,17 +1946,41 @@ export class SyncEngine {
     ).sort();
 
     // Read contents across all three commits BEFORE resetting to remoteHead.
-    const snapshots = new Map<
+    const textSnapshots = new Map<
       string,
       { base: string | null; local: string | null; remote: string | null }
     >();
+    const skillSnapshots = new Map<
+      string,
+      {
+        base: Buffer | null;
+        local: Buffer | null;
+        remote: Buffer | null;
+        baseMode: number | null;
+        localMode: number | null;
+        remoteMode: number | null;
+      }
+    >();
+
     for (const relPath of allSourcePaths) {
-      const [base, local, remote] = await Promise.all([
-        mergeBase ? readFileAtRef(this.paths.repoDir, mergeBase, relPath) : Promise.resolve(null),
-        readFileAtRef(this.paths.repoDir, localHead, relPath),
-        readFileAtRef(this.paths.repoDir, remoteHead, relPath),
-      ]);
-      snapshots.set(relPath, { base, local, remote });
+      if (isRepoSkillPath(relPath)) {
+        const [base, local, remote, baseMode, localMode, remoteMode] = await Promise.all([
+          mergeBase ? readBufferAtRef(this.paths.repoDir, mergeBase, relPath) : Promise.resolve(null),
+          readBufferAtRef(this.paths.repoDir, localHead, relPath),
+          readBufferAtRef(this.paths.repoDir, remoteHead, relPath),
+          mergeBase ? getFileModeAtRef(this.paths.repoDir, mergeBase, relPath) : Promise.resolve(null),
+          getFileModeAtRef(this.paths.repoDir, localHead, relPath),
+          getFileModeAtRef(this.paths.repoDir, remoteHead, relPath),
+        ]);
+        skillSnapshots.set(relPath, { base, local, remote, baseMode, localMode, remoteMode });
+      } else {
+        const [base, local, remote] = await Promise.all([
+          mergeBase ? readFileAtRef(this.paths.repoDir, mergeBase, relPath) : Promise.resolve(null),
+          readFileAtRef(this.paths.repoDir, localHead, relPath),
+          readFileAtRef(this.paths.repoDir, remoteHead, relPath),
+        ]);
+        textSnapshots.set(relPath, { base, local, remote });
+      }
     }
 
     // Rebase working tree cleanly onto remoteHead.
@@ -1250,7 +1991,124 @@ export class SyncEngine {
     let hasMergedChangesToPush = false;
 
     for (const relPath of allSourcePaths) {
-      const snap = snapshots.get(relPath);
+      if (isRepoSkillPath(relPath)) {
+        const snap = skillSnapshots.get(relPath);
+        if (!snap) continue;
+        const { base, local, remote, baseMode, localMode, remoteMode } = snap;
+        const localExec = isExecutableMode(localMode);
+        const remoteExec = isExecutableMode(remoteMode);
+        const baseExec = isExecutableMode(baseMode);
+
+        if (buffersEqual(local, remote) && localExec === remoteExec) {
+          continue;
+        }
+        if (buffersEqual(local, base) && localExec === baseExec) {
+          // Only remote changed -> remote is already checked out.
+          continue;
+        }
+        if (buffersEqual(remote, base) && remoteExec === baseExec) {
+          // Only local changed -> apply local addition/modification/deletion.
+          if (local === null) {
+            this.deleteRepoFileAndPrune(relPath);
+          } else {
+            this.writeRepoBuffer(relPath, local, localMode ?? 0o644);
+          }
+          hasMergedChangesToPush = true;
+          continue;
+        }
+
+        // Both sides changed this skill file differently!
+        const wsId = workspaceIdForRepoPath(relPath);
+        const mergedMode = localExec || remoteExec ? 0o755 : 0o644;
+        const anyBinary =
+          (base !== null && isBinaryBuffer(base)) ||
+          (local !== null && isBinaryBuffer(local)) ||
+          (remote !== null && isBinaryBuffer(remote));
+
+        if (!anyBinary && local !== null && remote !== null) {
+          const baseText = base ? normalizeNewlines(base.toString("utf8")) : "";
+          const localText = normalizeNewlines(local.toString("utf8"));
+          const remoteText = normalizeNewlines(remote.toString("utf8"));
+          const merge = mergeThreeWay(baseText, localText, remoteText);
+          if (!merge.hasConflict) {
+            this.writeRepoBuffer(relPath, Buffer.from(merge.merged, "utf8"), mergedMode);
+            hasMergedChangesToPush = true;
+            this.log("info", `Auto-merged non-overlapping edits in ${relPath}.`);
+          } else {
+            newConflicts.push({
+              id: `${wsId}:${relPath}`,
+              workspaceId: wsId,
+              repoPath: relPath,
+              source: "local-vs-remote",
+              fileMode: mergedMode,
+              baseContent: baseText,
+              localContent: localText,
+              remoteContent: remoteText,
+              hunks: merge.hunks,
+              detectedAt: new Date().toISOString(),
+            });
+            this.log("warn", `Conflict detected in ${relPath} (${merge.hunks.length} hunk(s)).`);
+          }
+        } else if (anyBinary) {
+          if (remote !== null) {
+            this.writeRepoBuffer(relPath, remote, remoteMode ?? 0o644);
+          } else if (local !== null) {
+            this.writeRepoBuffer(relPath, local, localMode ?? 0o644);
+          }
+          newConflicts.push({
+            id: `${wsId}:${relPath}`,
+            workspaceId: wsId,
+            repoPath: relPath,
+            source: "local-vs-remote",
+            binary: true,
+            fileMode: mergedMode,
+            baseContent: base ? base.toString("base64") : "",
+            localContent: local ? local.toString("base64") : "",
+            remoteContent: remote ? remote.toString("base64") : "",
+            hunks: [
+              {
+                id: "conflict-1",
+                baseLines: [base ? `(binary ${base.length} bytes)` : "(absent)"],
+                localLines: [local ? `(binary ${local.length} bytes)` : "(absent)"],
+                remoteLines: [remote ? `(binary ${remote.length} bytes)` : "(absent)"],
+                startLine: 0,
+              },
+            ],
+            detectedAt: new Date().toISOString(),
+          });
+          this.log("warn", `Binary conflict detected in ${relPath}.`);
+        } else {
+          // One side deleted, other side modified a text skill file: preserve modified copy and raise conflict.
+          const baseText = base ? normalizeNewlines(base.toString("utf8")) : "";
+          const localText = local ? normalizeNewlines(local.toString("utf8")) : "";
+          const remoteText = remote ? normalizeNewlines(remote.toString("utf8")) : "";
+          const kept = local ?? remote ?? Buffer.alloc(0);
+          this.writeRepoBuffer(relPath, kept, mergedMode);
+          newConflicts.push({
+            id: `${wsId}:${relPath}`,
+            workspaceId: wsId,
+            repoPath: relPath,
+            source: "local-vs-remote",
+            fileMode: mergedMode,
+            baseContent: baseText,
+            localContent: localText,
+            remoteContent: remoteText,
+            hunks: [
+              {
+                id: "conflict-1",
+                baseLines: baseText ? baseText.split("\n") : [],
+                localLines: localText ? localText.split("\n") : [],
+                remoteLines: remoteText ? remoteText.split("\n") : [],
+                startLine: 0,
+              },
+            ],
+            detectedAt: new Date().toISOString(),
+          });
+        }
+        continue;
+      }
+
+      const snap = textSnapshots.get(relPath);
       if (!snap) continue;
       const { base, local, remote } = snap;
 
@@ -1342,7 +2200,7 @@ export class SyncEngine {
     this.rebuildRenderedExports(mergedManifest);
 
     if (hasMergedChangesToPush) {
-      const committed = await stageAllAndCommit(this.paths.repoDir, "Sync instruction files");
+      const committed = await this.commitRepoChanges();
       if (committed) {
         const pushRes = await pushOrigin(this.paths.repoDir, branch);
         if (pushRes.ok) {
@@ -1359,12 +2217,14 @@ export class SyncEngine {
       this.state.lastRemoteSha = remoteHead;
     }
 
-    // Apply all non-conflicting workspaces to local disk!
+    // Apply all non-conflicting workspaces and synced skills to local disk!
     for (const wsId of this.allActiveWorkspaceIds(mergedManifest)) {
       if (this.hasActiveConflictForWorkspace(wsId)) continue;
       const applied = await this.applyWorkspaceToDisk(wsId, mergedManifest);
       updatedTargets.push(...applied);
     }
+    const appliedSkills = await this.applySyncedSkillsToDisk();
+    updatedTargets.push(...appliedSkills);
 
     return { pulled, pushed, updatedTargets };
   }
@@ -1553,35 +2413,80 @@ export class SyncEngine {
       throw new Error(`Conflict not found: ${args.conflictId}`);
     }
     const conflict = this.state.conflicts[idx]!;
-    let resolved: string;
+    const isSkillConflict = conflict.workspaceId.startsWith("skill:");
 
-    if (args.mode === "local") {
-      resolved = conflict.localContent;
-    } else if (args.mode === "remote") {
-      resolved = conflict.remoteContent;
-    } else if (args.mode === "custom") {
-      if (typeof args.content !== "string") {
-        throw new Error("Custom resolution requires 'content'.");
+    if (conflict.binary) {
+      if (args.mode !== "local" && args.mode !== "remote") {
+        throw new Error("Binary conflicts must be resolved with mode 'local' or 'remote'.");
       }
-      resolved = normalizeNewlines(args.content);
+      const chosenB64 = args.mode === "local" ? conflict.localContent : conflict.remoteContent;
+      if (chosenB64.length === 0) {
+        this.deleteRepoFileAndPrune(conflict.repoPath);
+      } else {
+        this.writeRepoBuffer(
+          conflict.repoPath,
+          Buffer.from(chosenB64, "base64"),
+          conflict.fileMode ?? 0o644,
+        );
+      }
     } else {
-      resolved = applyConflictResolutions(
-        conflict.baseContent,
-        conflict.localContent,
-        conflict.remoteContent,
-        conflict.hunks,
-        args.hunkChoices ?? {},
-      );
+      let resolved: string;
+      if (args.mode === "local") {
+        resolved = conflict.localContent;
+      } else if (args.mode === "remote") {
+        resolved = conflict.remoteContent;
+      } else if (args.mode === "custom") {
+        if (typeof args.content !== "string") {
+          throw new Error("Custom resolution requires 'content'.");
+        }
+        resolved = normalizeNewlines(args.content);
+      } else {
+        resolved = applyConflictResolutions(
+          conflict.baseContent,
+          conflict.localContent,
+          conflict.remoteContent,
+          conflict.hunks,
+          args.hunkChoices ?? {},
+        );
+      }
+
+      if (
+        isSkillConflict &&
+        resolved === "" &&
+        !conflict.repoPath.endsWith("/SKILL.md") &&
+        ((args.mode === "local" && conflict.localContent === "") ||
+          (args.mode === "remote" && conflict.remoteContent === ""))
+      ) {
+        this.deleteRepoFileAndPrune(conflict.repoPath);
+      } else if (isSkillConflict) {
+        this.writeRepoBuffer(
+          conflict.repoPath,
+          Buffer.from(resolved, "utf8"),
+          conflict.fileMode ?? 0o644,
+        );
+      } else {
+        this.writeRepoFile(conflict.repoPath, resolved);
+      }
     }
 
-    this.writeRepoFile(conflict.repoPath, resolved);
     this.state.conflicts.splice(idx, 1);
 
-    const manifest = this.loadManifest();
-    this.rebuildRenderedExports(manifest);
-    await this.applyWorkspaceToDisk(conflict.workspaceId, manifest, {
-      forceOverwriteDifferentDisk: true,
-    });
+    if (isSkillConflict) {
+      const skillName = conflict.workspaceId.slice("skill:".length);
+      if (!this.hasActiveConflictForWorkspace(conflict.workspaceId)) {
+        await this.applySyncedSkillsToDisk({
+          onlySkillNames: [skillName],
+          forceOverwriteDifferentDisk: true,
+        });
+      }
+    } else {
+      const manifest = this.loadManifest();
+      this.rebuildRenderedExports(manifest);
+      await this.applyWorkspaceToDisk(conflict.workspaceId, manifest, {
+        forceOverwriteDifferentDisk: true,
+      });
+    }
+
     this.saveState();
     this.log("info", `Resolved conflict in ${conflict.repoPath} using '${args.mode}'.`);
 
@@ -1896,16 +2801,51 @@ export class SyncEngine {
     return out;
   }
 
-  public getSkillsOverview(): { locations: SkillLocationInfo[]; skills: SkillRecordInfo[] } {
+  public getWatchedSkillDirectories(): string[] {
+    const out = new Set<string>();
+    const syncedNames = this.listRepoSyncedSkills();
+    for (const skillName of syncedNames) {
+      const sharedDir = path.join(this.paths.homeDir, ".agents", "skills", skillName);
+      if (fs.existsSync(sharedDir)) {
+        for (const sub of listSkillSubdirectories(sharedDir)) {
+          out.add(sub);
+        }
+      } else {
+        out.add(sharedDir);
+      }
+
+      for (const copy of this.collectLocalSkillCopies(skillName)) {
+        for (const sub of listSkillSubdirectories(copy.realPath)) {
+          out.add(sub);
+        }
+      }
+    }
+    return Array.from(out).sort();
+  }
+
+  public getSkillsOverview(): {
+    locations: SkillLocationInfo[];
+    skills: SkillRecordInfo[];
+    repoConnected: boolean;
+    conflicts: ConflictRecord[];
+  } {
     this.reloadRegistry();
     const locations = getSkillLocations(this.registry, this.paths.homeDir);
+    const syncedSkills = this.getRepoSyncedSkillsMap();
+    const skillConflicts = this.state.conflicts.filter((c) => c.workspaceId.startsWith("skill:"));
     const skills = scanSkills(
       locations,
       this.registry,
       this.paths.homeDir,
       this.config.trackedSkills,
+      { syncedSkills, skillConflicts },
     );
-    return { locations, skills };
+    return {
+      locations,
+      skills,
+      repoConnected: Boolean(this.config.repository),
+      conflicts: skillConflicts,
+    };
   }
 
   public syncLocalSkill(args: {
@@ -1926,11 +2866,14 @@ export class SyncEngine {
       "info",
       `Synced local skill '${args.skillName}' from ${args.sourceLocationId} -> ${res.updatedLocations.join(", ") || "none"}.`,
     );
+    const syncedSkills = this.getRepoSyncedSkillsMap();
+    const skillConflicts = this.state.conflicts.filter((c) => c.workspaceId.startsWith("skill:"));
     const updated = scanSkills(
       locations,
       this.registry,
       this.paths.homeDir,
       this.config.trackedSkills,
+      { syncedSkills, skillConflicts },
     );
     return { updatedLocations: res.updatedLocations, skills: updated };
   }
@@ -2104,6 +3047,8 @@ export class SyncEngine {
       lastRemoteSha: this.state.lastRemoteSha,
       lastError: this.state.lastError,
       conflictCount: this.state.conflicts.length,
+      syncedSkills: this.listRepoSyncedSkills(),
+      skillConflicts: this.state.conflicts.filter((c) => c.workspaceId.startsWith("skill:")),
       workspaces,
       pendingProjects,
       discoveredProjects,

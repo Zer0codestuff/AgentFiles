@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { readJsonFile } from "./paths.js";
+import { readJsonFile, resolveSymlinkTarget } from "./paths.js";
 import type { AgentDefinition } from "./types.js";
 
 /**
@@ -36,7 +36,8 @@ export const BUILTIN_AGENTS: readonly AgentDefinition[] = [
     globalInstructionPath: ".gemini/config/AGENTS.md",
     globalSymlinkPaths: [".gemini/GEMINI.md"],
     projectInstructionFile: "AGENTS.md",
-    skillsDir: ".gemini/skills",
+    skillsDir: ".gemini/config/skills",
+    companionSkillsDirs: [".gemini/skills", ".gemini/antigravity-cli/skills"],
     readableSkillLocations: ["antigravity", "shared"],
   },
   {
@@ -135,6 +136,7 @@ export function loadAgentRegistry(customAgentsFile?: string): AgentDefinition[] 
               ? raw.projectInstructionFile
               : (existing?.projectInstructionFile ?? "AGENTS.md"),
           skillsDir: raw.skillsDir !== undefined ? raw.skillsDir : (existing?.skillsDir ?? null),
+          companionSkillsDirs: raw.companionSkillsDirs ?? existing?.companionSkillsDirs,
           readableSkillLocations: raw.readableSkillLocations ?? existing?.readableSkillLocations,
         });
       }
@@ -169,6 +171,76 @@ export function resolveGlobalSymlinkPaths(agent: AgentDefinition, homeDir: strin
 export function resolveSkillsDirectory(agent: AgentDefinition, homeDir: string): string | null {
   if (!agent.skillsDir) return null;
   return path.join(homeDir, agent.skillsDir);
+}
+
+/**
+ * Resolves additional companion skill directories that already exist (or belong to an installed
+ * provider instance such as T3 Code's Antigravity provider) and resolve to a distinct real path
+ * from the agent's primary `skillsDir`.
+ */
+export function resolveCompanionSkillsDirectories(
+  agent: AgentDefinition,
+  homeDir: string,
+): string[] {
+  const primary = resolveSkillsDirectory(agent, homeDir);
+  const seenReal = new Set<string>();
+  const primaryResolved = primary ? safeRealpathOrResolve(primary) : null;
+  if (primaryResolved) {
+    seenReal.add(primaryResolved);
+  }
+
+  const candidates: string[] = [];
+
+  for (const rel of agent.companionSkillsDirs ?? []) {
+    const abs = path.join(homeDir, rel);
+    // Only include companion directories that already exist (or whose non-home parent dir exists
+    // for CLI subdirectories like ~/.gemini/antigravity-cli/skills) so we do not clutter fresh homes.
+    const parent = path.dirname(abs);
+    const parentIsAgentHome = path.resolve(parent) === path.resolve(path.join(homeDir, agent.homeDir));
+    if (fs.existsSync(abs) || (!parentIsAgentHome && fs.existsSync(parent))) {
+      candidates.push(abs);
+    }
+  }
+
+  // Detect T3 Code Antigravity provider config directories (~/.t3/userdata/providers/antigravity/*/config/skills).
+  // When T3 Code symlinks config/skills -> ~/.gemini/config/skills, realpath deduplication skips it cleanly.
+  if (agent.key === "antigravity") {
+    const t3ProvidersRoot = path.join(homeDir, ".t3", "userdata", "providers", "antigravity");
+    try {
+      const entries = fs.readdirSync(t3ProvidersRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+        const configDir = path.join(t3ProvidersRoot, entry.name, "config");
+        if (fs.existsSync(configDir)) {
+          candidates.push(path.join(configDir, "skills"));
+        }
+      }
+    } catch {
+      // T3 Code Antigravity provider directory does not exist on this machine.
+    }
+  }
+
+  const out: string[] = [];
+  for (const dir of candidates) {
+    const real = safeRealpathOrResolve(dir);
+    if (seenReal.has(real)) continue;
+    seenReal.add(real);
+    out.push(dir);
+  }
+
+  return out;
+}
+
+function safeRealpathOrResolve(targetPath: string): string {
+  try {
+    return fs.realpathSync(targetPath);
+  } catch {
+    try {
+      return path.resolve(resolveSymlinkTarget(targetPath).realPath);
+    } catch {
+      return path.resolve(targetPath);
+    }
+  }
 }
 
 export function renderedFileNameForAgent(agentKey: string, registry: AgentDefinition[]): string {

@@ -327,6 +327,52 @@ describe("skills scanning, state computation, and syncing", () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   });
+
+  it("uses ~/.gemini/config/skills for Antigravity, deduplicates symlinked T3 providers, and skips escaping symlinks", () => {
+    const tmpHome = makeTempDir("af-agy-skills-");
+    const outsideDir = makeTempDir("af-outside-");
+    try {
+      const secretFile = path.join(outsideDir, "secret.txt");
+      fs.writeFileSync(secretFile, "do-not-leak\n", "utf8");
+
+      const agyConfigSkills = path.join(tmpHome, ".gemini", "config", "skills");
+      const agyLegacySkills = path.join(tmpHome, ".gemini", "skills");
+      ensureDir(agyConfigSkills);
+      ensureDir(agyLegacySkills);
+
+      // Provider 1 symlinks config/skills -> ~/.gemini/config/skills (standard T3 Code setup: deduplicated).
+      const t3Prov1Config = path.join(tmpHome, ".t3", "userdata", "providers", "antigravity", "p1", "config");
+      ensureDir(t3Prov1Config);
+      fs.symlinkSync(agyConfigSkills, path.join(t3Prov1Config, "skills"));
+
+      // Provider 2 has a separate config/skills folder (must be included as a companion dir).
+      const t3Prov2Config = path.join(tmpHome, ".t3", "userdata", "providers", "antigravity", "p2", "config");
+      ensureDir(path.join(t3Prov2Config, "skills"));
+
+      const registry: AgentDefinition[] = [...BUILTIN_AGENTS];
+      const locations = getSkillLocations(registry, tmpHome);
+      const agyLoc = locations.find((l) => l.id === "antigravity");
+      assert.ok(agyLoc);
+      assert.equal(agyLoc.directory, agyConfigSkills);
+      assert.ok(agyLoc.companionDirectories?.includes(agyLegacySkills));
+      assert.ok(agyLoc.companionDirectories?.includes(path.join(t3Prov2Config, "skills")));
+      assert.equal(agyLoc.companionDirectories?.includes(path.join(t3Prov1Config, "skills")), false);
+
+      // Skill with an internal symlink escaping outside the skill root must ignore the escaped file.
+      const skillDir = writeSkill(agyConfigSkills, "safe-skill", {
+        "SKILL.md": "---\nname: safe-skill\ndescription: Safe\n---\n# Safe\n",
+      });
+      fs.symlinkSync(secretFile, path.join(skillDir, "escaped.txt"));
+
+      const scanned = scanSkills(locations, registry, tmpHome, []);
+      const rec = scanned.find((s) => s.name === "safe-skill");
+      assert.ok(rec);
+      assert.deepEqual(Object.keys(rec.installations["antigravity"]?.fileDigests ?? {}), ["SKILL.md"]);
+    } finally {
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("FileWatcher", () => {
@@ -395,6 +441,44 @@ describe("FileWatcher", () => {
       // close() clears all directory handles.
       watcher.close();
       assert.deepEqual(watcher.getWatchedDirectories(), []);
+    } finally {
+      watcher.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("watches skill directories for arbitrary file changes while ignoring temp/junk files", async () => {
+    const tmpDir = makeTempDir("af-skill-watch-");
+    const skillDir = path.join(tmpDir, "mysquad");
+    ensureDir(skillDir);
+
+    const events: string[][] = [];
+    const watcher = new FileWatcher({
+      debounceMs: 60,
+      suppressGraceMs: 150,
+      persistent: false,
+      onChange: (changed) => {
+        events.push(changed);
+      },
+    });
+
+    try {
+      watcher.updateWatchedDirectories([skillDir]);
+      await sleep(80);
+
+      // Temp files starting with .agent-files- must be ignored.
+      fs.writeFileSync(path.join(skillDir, ".agent-files-123.tmp"), "temp\n", "utf8");
+      await sleep(160);
+      assert.equal(events.length, 0);
+
+      // Real skill file edit must trigger onChange.
+      fs.writeFileSync(path.join(skillDir, "SKILL.md"), "# Updated\n", "utf8");
+      const deadline = Date.now() + 2000;
+      while (events.length === 0 && Date.now() < deadline) {
+        await sleep(30);
+      }
+      assert.ok(events.length >= 1);
+      assert.ok(events.flat().some((p) => p.endsWith("SKILL.md") || p === skillDir));
     } finally {
       watcher.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

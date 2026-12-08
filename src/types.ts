@@ -25,6 +25,8 @@ export interface AgentDefinition {
   projectInstructionFile: string | null;
   /** Relative path from $HOME to the agent's local skills directory, or null. */
   skillsDir: string | null;
+  /** Optional companion skills directories relative to $HOME kept linked when present (e.g. ".gemini/skills"). */
+  companionSkillsDirs?: string[];
   /** Compatibility skill location IDs this agent also reads (e.g. "shared" for ~/.agents/skills). */
   readableSkillLocations?: string[];
 }
@@ -47,7 +49,7 @@ export interface LocalConfig {
   scanRoots: string[];
   /** Explicit project slug -> local absolute path bindings on this machine. */
   projectBindings: Record<string, string>;
-  /** Local-only tracked skills kept in sync across agent skill folders (never uploaded to GitHub). */
+  /** Local tracked skill baselines for detecting local multi-location divergence. */
   trackedSkills: TrackedSkillConfig[];
   /** Number of backup copies retained per managed file. */
   retainedBackups: number;
@@ -121,6 +123,13 @@ export interface TargetSnapshot {
   updatedAt: string;
 }
 
+export interface SyncedSkillSnapshot {
+  name: string;
+  digest: string;
+  fileDigests: Record<string, string>;
+  updatedAt: string;
+}
+
 /** Persistent per-machine state stored in ~/.local/state/agent-files/state.json. */
 export interface LocalSyncState {
   schemaVersion: 2;
@@ -129,6 +138,8 @@ export interface LocalSyncState {
   lastError: string | null;
   /** workspaceId ("global" or "project:<slug>") -> targetKey -> last rendered snapshot. */
   lastRendered: Record<string, Record<string, TargetSnapshot>>;
+  /** skillName -> last synced snapshot across machines. */
+  lastSyncedSkills: Record<string, SyncedSkillSnapshot>;
   /** Active unresolved conflicts (isolated per file/workspace; never freezes unrelated workspaces). */
   conflicts: ConflictRecord[];
   /** Ring buffer of recent sync events for CLI / Web UI logs. */
@@ -145,12 +156,16 @@ export interface ConflictHunk {
 
 export interface ConflictRecord {
   id: string;
-  /** Workspace ID ("global" or "project:<slug>"). */
+  /** Workspace ID ("global", "project:<slug>", or "skill:<name>"). */
   workspaceId: string;
-  /** Repo-relative file path (e.g. "global/base.md", "global/overrides/claude.md", "projects/<slug>/base.md"). */
+  /** Repo-relative file path (e.g. "global/base.md", "projects/<slug>/base.md", "skills/<name>/SKILL.md"). */
   repoPath: string;
   /** Whether conflict came from two local external edits or a local-vs-remote Git divergence. */
   source: "local-vs-remote" | "external-disk-divergence";
+  /** True when the conflicting file is binary (base/local/remote strings store base64 payloads). */
+  binary?: boolean;
+  /** Optional POSIX file permission mode to preserve on resolution (e.g. 0o755 for scripts). */
+  fileMode?: number;
   baseContent: string;
   localContent: string;
   remoteContent: string;
@@ -237,6 +252,7 @@ export interface SkillLocationInfo {
   id: string;
   title: string;
   directory: string;
+  companionDirectories?: string[];
   agentKey: string | null;
   available: boolean;
 }
@@ -257,6 +273,10 @@ export interface SkillRecordInfo {
   installations: Record<string, SkillInstallationInfo>;
   variantCount: number;
   tracked: boolean;
+  cloudSynced: boolean;
+  cloudDigest: string | null;
+  systemLinked: boolean;
+  conflicts: ConflictRecord[];
   state: "synchronized" | "differs" | "missing" | "conflict";
 }
 
@@ -275,6 +295,8 @@ export interface DaemonStatusPayload {
   lastRemoteSha: string | null;
   lastError: string | null;
   conflictCount: number;
+  syncedSkills: string[];
+  skillConflicts: ConflictRecord[];
   workspaces: WorkspaceRuntimeSnapshot[];
   pendingProjects: ProjectManifestEntry[];
   discoveredProjects: Array<{ slug: string; name: string; localPath: string; remoteCanonicalKey: string }>;

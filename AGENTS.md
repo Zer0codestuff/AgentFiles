@@ -2,7 +2,7 @@
 
 ## Purpose and architecture
 
-Agent Files v2 is a cross-platform (macOS + Linux) background daemon, CLI, and local Web UI for keeping coding-agent instruction files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) synchronized across agents and computers through a private Git repository.
+Agent Files v2 is a cross-platform (macOS + Linux) background daemon, CLI, and local Web UI for keeping coding-agent instruction files (`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`) and opt-in skills synchronized across agents and computers through a private Git repository.
 
 Core design:
 - **Zero production npm dependencies**: pure TypeScript compiled to Node.js (>= 20) ESM (`dist/src/`).
@@ -12,7 +12,7 @@ Core design:
 - **Symlink-safe writes & backups (`paths.ts`)**: resolves symlinks before atomic writes (preserving links such as `~/.gemini/GEMINI.md -> ~/.gemini/config/AGENTS.md`) and backs up every file before overwriting.
 - **Cross-platform background service (`service.ts`)**: `launchd` user agent on macOS, `systemd --user` service + `.desktop` launcher on Linux (including Omarchy/Hyprland).
 - **Local Web UI (`server.ts`, `ui/dashboard.ts`)**: loopback-only (`127.0.0.1:47821`) HTTP + SSE dashboard with Host/Origin validation, live diffs, and a per-hunk 3-way conflict resolver.
-- **Local-only skills (`skills.ts`)**: compares and mirrors local skill folders across agents without ever uploading skills to GitHub.
+- **Opt-in cross-machine skills (`skills.ts`, `engine.ts`)**: compares and mirrors local skill folders across agents, and optionally syncs selected skills via `skills/<name>/` in the private Git repository into `~/.agents/skills/<name>` with safe symlinks into installed agent skill folders (including Antigravity `~/.gemini/config/skills` and companion / T3 Code provider directories). Skips ignored vendor/cache files and symlinks escaping the skill root, and keeps OS-bundled system skills opt-in.
 
 ## Run, build, and test
 
@@ -34,7 +34,7 @@ Core design:
 ## Do not
 
 - Do not use `<!-- except: ... -->` markers or `<!-- end -->` delimiters in templates.
-- Do not upload skills, local filesystem paths, credentials, or local config to the sync Git repository.
+- Do not upload non-opted-in skills, escaping symlinks, local filesystem paths, credentials, or local config to the sync Git repository.
 - Do not force-push the sync repository or leave it stuck in an active rebase/merge state.
 - Do not overwrite managed files without creating a backup first.
 - Do not destroy symlinks during atomic writes.

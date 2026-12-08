@@ -1881,6 +1881,7 @@ const DASHBOARD_SCRIPT = `
     selectedSkillLocationId: null,
     skillSyncSourceId: null,
     skillSyncTargets: {},
+    skillCloudBusy: false,
     skillDocContent: "",
     skillDocLoading: false,
     skillDocReqId: 0,
@@ -2071,6 +2072,7 @@ const DASHBOARD_SCRIPT = `
   function applyStatusPayload(payload) {
     if (!payload) return;
     var prevWsId = state.nav.kind === "workspace" ? state.nav.workspaceId : null;
+    var prevSyncedAt = state.status ? state.status.lastSyncedAt : null;
     state.status = payload;
     if (typeof payload.pollIntervalSeconds === "number" && !state.settingsSaving) {
       state.pollIntervalDraft = payload.pollIntervalSeconds;
@@ -2094,6 +2096,15 @@ const DASHBOARD_SCRIPT = `
       renderMain();
       if (state.nav.kind === "workspace" && state.workspaceMode === "diff" && prevWsId === state.nav.workspaceId) {
         loadDiffForCurrentWorkspace();
+      } else if (
+        state.nav.kind === "skills" &&
+        state.skillsLoaded &&
+        !state.skillsLoading &&
+        !state.skillCloudBusy &&
+        !payload.syncing &&
+        prevSyncedAt !== payload.lastSyncedAt
+      ) {
+        loadSkills();
       }
     } else if (typingInEditor) {
       updateEditorToolbarState();
@@ -2407,11 +2418,20 @@ const DASHBOARD_SCRIPT = `
     var savedTheme = getSavedTheme();
     var themeLabel = savedTheme === "system" ? "Auto" : (savedTheme === "dark" ? "Dark" : "Light");
 
+    var syncedSkillCount = st && Array.isArray(st.syncedSkills) ? st.syncedSkills.length : 0;
+    var skillConflictCount = st && Array.isArray(st.skillConflicts) ? st.skillConflicts.length : 0;
+
     html.push('<div class="sidebar-footer">');
     html.push('  <button class="nav-item' + (skillsActive ? ' active' : '') + '" data-action="nav-skills">');
     html.push(ICONS.spark);
     html.push('    <span class="nav-label">Skills</span>');
-    html.push('    <span class="nav-badge muted">Local</span>');
+    if (skillConflictCount > 0) {
+      html.push('  <span class="nav-badge warn">' + skillConflictCount + '</span>');
+    } else if (syncedSkillCount > 0) {
+      html.push('  <span class="nav-badge muted">' + syncedSkillCount + ' synced</span>');
+    } else {
+      html.push('  <span class="nav-badge muted">Local</span>');
+    }
     html.push('  </button>');
     html.push('  <button class="nav-item' + (settingsActive ? ' active' : '') + '" data-action="nav-settings">');
     html.push(ICONS.sliders);
@@ -3128,11 +3148,14 @@ const DASHBOARD_SCRIPT = `
     }
 
     var instKeys = Object.keys(found.installations || {});
-    if (!state.selectedSkillLocationId || !found.installations[state.selectedSkillLocationId]) {
-      state.selectedSkillLocationId = instKeys.length > 0 ? instKeys[0] : null;
+    if (
+      !state.selectedSkillLocationId ||
+      (state.selectedSkillLocationId !== "cloud" && !found.installations[state.selectedSkillLocationId])
+    ) {
+      state.selectedSkillLocationId = instKeys.length > 0 ? instKeys[0] : (found.cloudSynced ? "cloud" : null);
     }
     if (!state.skillSyncSourceId || !found.installations[state.skillSyncSourceId]) {
-      state.skillSyncSourceId = state.selectedSkillLocationId;
+      state.skillSyncSourceId = instKeys.length > 0 ? instKeys[0] : null;
       initDefaultSkillTargets(state.skillSyncSourceId);
     }
 
@@ -3181,12 +3204,22 @@ const DASHBOARD_SCRIPT = `
   }
 
   function renderSkillsView(container) {
+    var st = state.status;
+    var repoConnected = Boolean(st && st.repoConnected);
+    var cloudCount = 0;
+    for (var ci = 0; ci < state.skillsList.length; ci++) {
+      if (state.skillsList[ci].cloudSynced) cloudCount++;
+    }
+    var headerBadgeText = cloudCount > 0
+      ? (cloudCount + (cloudCount === 1 ? " synced across machines" : " synced across machines"))
+      : (repoConnected ? "Cloud sync available" : "Local only");
+
     var html = [];
     html.push('<div class="view-header">');
     html.push('  <div class="view-title-group">');
     html.push('    <h1 class="view-title">Skills</h1>');
-    html.push('    <span class="nav-badge muted">Local only</span>');
-    html.push('    <span class="view-subtitle">Managed locally across installed agent folders</span>');
+    html.push('    <span class="nav-badge muted">' + esc(headerBadgeText) + '</span>');
+    html.push('    <span class="view-subtitle">Compare across installed agents and sync selected skills via your private repository</span>');
     html.push('  </div>');
     html.push('  <div class="header-actions">');
     html.push('    <button class="btn btn-sm" data-action="refresh-skills"' + (state.skillsLoading ? ' disabled' : '') + '>' + ICONS.sync + ' Refresh</button>');
@@ -3230,7 +3263,14 @@ const DASHBOARD_SCRIPT = `
         html.push('<button class="skill-row' + (active ? ' active' : '') + '" data-action="select-skill" data-skill-name="' + esc(sk.name) + '">');
         html.push('  <div class="skill-row-top">');
         html.push('    <span class="skill-name">' + esc(sk.name) + '</span>');
-        html.push('    <span class="target-state ' + badge.cls + '">' + badge.label + '</span>');
+        html.push('    <span style="display:inline-flex;align-items:center;gap:4px;">');
+        if (sk.cloudSynced) {
+          html.push('    <span class="nav-badge muted">Cloud</span>');
+        } else if (sk.systemLinked) {
+          html.push('    <span class="nav-badge muted">System</span>');
+        }
+        html.push('      <span class="target-state ' + badge.cls + '">' + badge.label + '</span>');
+        html.push('    </span>');
         html.push('  </div>');
         if (sk.summary) {
           html.push('  <div class="skill-summary">' + esc(sk.summary) + '</div>');
@@ -3255,6 +3295,12 @@ const DASHBOARD_SCRIPT = `
       html.push('    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">');
       html.push('      <h2 style="margin:0;font-size:15px;font-weight:600;">' + esc(selected.name) + '</h2>');
       html.push('      <span class="target-state ' + sBadge.cls + '">' + sBadge.label + '</span>');
+      if (selected.cloudSynced) {
+        html.push('    <span class="nav-badge muted">Cloud synced</span>');
+      }
+      if (selected.systemLinked) {
+        html.push('    <span class="nav-badge muted">System</span>');
+      }
       if (selected.tracked) {
         html.push('    <span class="nav-badge muted">Tracked</span>');
       }
@@ -3264,6 +3310,52 @@ const DASHBOARD_SCRIPT = `
       }
       html.push('  </div>');
       html.push('</div>');
+
+      // Cross-machine sync card
+      var repoLabel = (st && st.repository) ? st.repository : "your private Git repository";
+      var cloudHint = selected.cloudSynced
+        ? ("Synced via " + repoLabel + " to ~/.agents/skills/" + selected.name + " and linked into installed agents.")
+        : repoConnected
+          ? ("Sync this skill across computers via " + repoLabel + "." + (selected.systemLinked ? " Linked to a system path outside your home folder (OS-specific)." : ""))
+          : "Connect a private Git repository in Sync & Settings to sync skills across computers.";
+      var cloudDisabled = state.skillCloudBusy || (!selected.cloudSynced && (!repoConnected || installedLocIds.length === 0));
+
+      html.push('<div class="card">');
+      html.push('  <div class="card-body">');
+      html.push('    <div class="setting-row">');
+      html.push('      <div class="setting-info">');
+      html.push('        <div class="setting-title">Sync across machines</div>');
+      html.push('        <div class="setting-desc">' + esc(cloudHint) + '</div>');
+      html.push('      </div>');
+      html.push('      <label class="switch">');
+      html.push('        <input type="checkbox" data-action="toggle-skill-cloud" data-skill-name="' + esc(selected.name) + '"' + (selected.cloudSynced ? ' checked' : '') + (cloudDisabled ? ' disabled' : '') + '>');
+      html.push('        <span class="switch-track"></span>');
+      html.push('      </label>');
+      html.push('    </div>');
+      html.push('  </div>');
+      html.push('</div>');
+
+      // Active skill conflicts card
+      if (selected.conflicts && selected.conflicts.length > 0) {
+        html.push('<div class="card">');
+        html.push('  <div class="card-header"><h3 class="card-title">Sync Conflicts</h3><span class="target-state unreadable">' + selected.conflicts.length + (selected.conflicts.length === 1 ? ' file' : ' files') + '</span></div>');
+        html.push('  <div class="card-body" style="display:flex;flex-direction:column;gap:10px;">');
+        for (var sc = 0; sc < selected.conflicts.length; sc++) {
+          var sconf = selected.conflicts[sc];
+          html.push('    <div class="setting-row">');
+          html.push('      <div class="setting-info">');
+          html.push('        <div class="setting-title mono">' + esc(sconf.repoPath) + '</div>');
+          html.push('        <div class="setting-desc">' + esc(sconf.binary ? "Binary file diverged between local and remote." : (sconf.hunks.length + " conflicting hunk(s) between local and remote.")) + '</div>');
+          html.push('      </div>');
+          html.push('      <div style="display:flex;gap:6px;flex-wrap:wrap;">');
+          html.push('        <button class="btn btn-sm" data-action="resolve-skill-conflict" data-conflict-id="' + esc(sconf.id) + '" data-mode="local">Keep Local</button>');
+          html.push('        <button class="btn btn-sm btn-primary" data-action="resolve-skill-conflict" data-conflict-id="' + esc(sconf.id) + '" data-mode="remote">Use Remote</button>');
+          html.push('      </div>');
+          html.push('    </div>');
+        }
+        html.push('  </div>');
+        html.push('</div>');
+      }
 
       // Installed locations card
       html.push('<div class="card">');
@@ -3341,8 +3433,9 @@ const DASHBOARD_SCRIPT = `
 
       // SKILL.md preview card
       var previewLoc = findSkillLocation(state.selectedSkillLocationId);
+      var previewTitle = state.selectedSkillLocationId === "cloud" ? "Cloud repository" : (previewLoc ? previewLoc.title : "");
       html.push('<div class="card">');
-      html.push('  <div class="card-header"><h3 class="card-title">SKILL.md Preview</h3><span style="font-size:11.5px;color:var(--text-muted);">' + esc(previewLoc ? previewLoc.title : "") + '</span></div>');
+      html.push('  <div class="card-header"><h3 class="card-title">SKILL.md Preview</h3><span style="font-size:11.5px;color:var(--text-muted);">' + esc(previewTitle) + '</span></div>');
       html.push('  <pre id="skill-doc-preview" class="doc-preview">' + esc(state.skillDocLoading ? "Loading SKILL.md..." : (state.skillDocContent || "(empty SKILL.md)")) + '</pre>');
       html.push('</div>');
     }
@@ -3772,6 +3865,57 @@ const DASHBOARD_SCRIPT = `
       renderMain();
     }).catch(function (err) {
       showToast("Skill copy failed: " + err.message, "error");
+    });
+  }
+
+  function toggleSkillCloudSync(skillName, enabled) {
+    state.skillCloudBusy = true;
+    renderMain();
+    var payload = { skillName: skillName, enabled: enabled };
+    if (enabled && state.skillSyncSourceId) {
+      payload.sourceLocationId = state.skillSyncSourceId;
+    }
+    apiFetch("/api/skills/cloud", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      state.skillCloudBusy = false;
+      if (res && res.overview) {
+        state.skillsLocations = res.overview.locations || state.skillsLocations;
+        state.skillsList = res.overview.skills || state.skillsList;
+      }
+      if (res && res.status) {
+        state.status = res.status;
+      }
+      ensureSelectedSkill();
+      showToast(
+        enabled
+          ? ("Enabled cross-machine sync for " + skillName)
+          : ("Disabled cross-machine sync for " + skillName + " (local files kept)"),
+        "ok"
+      );
+      renderSidebar();
+      renderMain();
+    }).catch(function (err) {
+      state.skillCloudBusy = false;
+      showToast("Failed to update skill sync: " + err.message, "error");
+      renderMain();
+    });
+  }
+
+  function resolveSkillConflictAction(conflictId, mode) {
+    apiFetch("/api/conflicts/resolve", {
+      method: "POST",
+      body: JSON.stringify({ conflictId: conflictId, mode: mode })
+    }).then(function (res) {
+      if (res && res.status) {
+        state.status = res.status;
+      }
+      showToast("Resolved skill conflict (" + mode + ")", "ok");
+      renderSidebar();
+      loadSkills();
+    }).catch(function (err) {
+      showToast("Failed to resolve conflict: " + err.message, "error");
     });
   }
 
@@ -4220,6 +4364,15 @@ const DASHBOARD_SCRIPT = `
       return;
     }
 
+    if (action === "resolve-skill-conflict") {
+      var scId = target.getAttribute("data-conflict-id");
+      var scMode = target.getAttribute("data-mode");
+      if (scId && scMode) {
+        resolveSkillConflictAction(scId, scMode);
+      }
+      return;
+    }
+
     if (action === "save-poll-interval") {
       var pollEl = document.getElementById("poll-input");
       if (pollEl) {
@@ -4270,6 +4423,14 @@ const DASHBOARD_SCRIPT = `
       if (lid) {
         state.skillSyncTargets[lid] = Boolean(target.checked);
         renderMain();
+      }
+      return;
+    }
+
+    if (action === "toggle-skill-cloud") {
+      var skillName = target.getAttribute("data-skill-name");
+      if (skillName) {
+        toggleSkillCloudSync(skillName, Boolean(target.checked));
       }
       return;
     }

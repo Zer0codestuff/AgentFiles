@@ -179,4 +179,66 @@ describe("DaemonServer HTTP + SSE + Security", () => {
     });
     assert.equal(badOrigin.statusCode, 403);
   });
+
+  it("exposes /api/skills/cloud and /api/skills/doc?locationId=cloud cleanly", async () => {
+    const home = makeTempDir("af-srv-skills-");
+    atomicWriteFile(path.join(home, ".codex", "AGENTS.md"), "# Defaults\n");
+    atomicWriteFile(
+      path.join(home, ".agents", "skills", "mysquad", "SKILL.md"),
+      "---\nname: mysquad\ndescription: Squad orchestrator\n---\n# MySquad\n",
+    );
+
+    const server = new DaemonServer({
+      homeDir: home,
+      port: 0,
+      enableWatcher: false,
+      enablePolling: false,
+    });
+    activeServers.push(server);
+    const { port } = await server.start();
+    server.engine.initializeLocalFromDisk();
+
+    const enableRes = await httpRequest({
+      port,
+      method: "POST",
+      path: "/api/skills/cloud",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: `http://127.0.0.1:${port}`,
+      },
+      body: JSON.stringify({ skillName: "mysquad", enabled: true }),
+    });
+    assert.equal(enableRes.statusCode, 200);
+    const enableJson = JSON.parse(enableRes.body) as {
+      ok: boolean;
+      status: { syncedSkills: string[] };
+      overview: { skills: Array<{ name: string; cloudSynced: boolean }> };
+    };
+    assert.equal(enableJson.ok, true);
+    assert.deepEqual(enableJson.status.syncedSkills, ["mysquad"]);
+    assert.equal(enableJson.overview.skills.find((s) => s.name === "mysquad")?.cloudSynced, true);
+
+    const cloudDocRes = await httpRequest({
+      port,
+      path: "/api/skills/doc?locationId=cloud&name=mysquad",
+    });
+    assert.equal(cloudDocRes.statusCode, 200);
+    assert.match(JSON.parse(cloudDocRes.body).content, /# MySquad/);
+
+    const disableRes = await httpRequest({
+      port,
+      method: "POST",
+      path: "/api/skills/cloud",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: `http://127.0.0.1:${port}`,
+      },
+      body: JSON.stringify({ skillName: "mysquad", enabled: false }),
+    });
+    assert.equal(disableRes.statusCode, 200);
+    const disableJson = JSON.parse(disableRes.body) as { status: { syncedSkills: string[] } };
+    assert.deepEqual(disableJson.status.syncedSkills, []);
+    // Local skill file preserved after disabling cloud sync.
+    assert.equal(fs.existsSync(path.join(home, ".agents", "skills", "mysquad", "SKILL.md")), true);
+  });
 });

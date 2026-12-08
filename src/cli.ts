@@ -27,7 +27,7 @@ Usage:
   agent-files resolve <conflictId> --mode local|remote|both
   agent-files projects [list | add <dir> | link <slug> <dir> | remove <slug> [--remote] | scan [--auto-link]]
   agent-files agents
-  agent-files skills [list | sync <name> --from <loc> --to <loc1,loc2>]
+  agent-files skills [list | sync <name> --from <loc> --to <loc1,loc2> | cloud <list|enable|disable> [name] [--from <loc>]]
   agent-files daemon [--port <port>] [--no-watch]
   agent-files service [install | uninstall | status | logs]
   agent-files ui
@@ -79,6 +79,54 @@ function isDaemonReachable(port: number): Promise<boolean> {
       req.destroy();
       resolve(false);
     });
+  });
+}
+
+function postDaemonJson<T>(port: number, pathname: string, payload: unknown): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const body = JSON.stringify(payload);
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        method: "POST",
+        path: pathname,
+        timeout: 60_000,
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+          Origin: `http://127.0.0.1:${port}`,
+        },
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let parsed: unknown = {};
+          try {
+            parsed = text ? JSON.parse(text) : {};
+          } catch {
+            parsed = { error: text };
+          }
+          if ((res.statusCode ?? 500) >= 400) {
+            const msg =
+              typeof parsed === "object" && parsed !== null && "error" in parsed
+                ? String((parsed as { error: unknown }).error)
+                : `HTTP ${res.statusCode}`;
+            reject(new Error(msg));
+            return;
+          }
+          resolve(parsed as T);
+        });
+      },
+    );
+    req.on("error", reject);
+    req.on("timeout", () => {
+      req.destroy(new Error("Daemon request timed out."));
+    });
+    req.write(body);
+    req.end();
   });
 }
 
@@ -135,6 +183,16 @@ async function main(): Promise<void> {
           process.stdout.write(`  - ${t.title.padEnd(13)} ${t.status.padEnd(16)} ${loc}\n`);
         }
       }
+      if (status.syncedSkills.length > 0) {
+        process.stdout.write("\n[Synced Skills]\n");
+        for (const skillName of status.syncedSkills) {
+          const hasConflict = status.skillConflicts.some(
+            (c) => c.workspaceId === `skill:${skillName}`,
+          );
+          const stateLabel = hasConflict ? "conflict" : "synced";
+          process.stdout.write(`  - ${skillName.padEnd(20)} ${stateLabel.padEnd(10)} ~/.agents/skills/${skillName}\n`);
+        }
+      }
       if (status.discoveredProjects.length > 0) {
         process.stdout.write("\nAuto-discovered local clones ready to link:\n");
         for (const d of status.discoveredProjects) {
@@ -145,7 +203,11 @@ async function main(): Promise<void> {
     }
 
     case "sync": {
-      const res = await engine.sync();
+      const port = engine.getConfig().port;
+      const useDaemon = !process.env["AGENT_FILES_HOME"] && (await isDaemonReachable(port));
+      const res = useDaemon
+        ? await postDaemonJson<Awaited<ReturnType<typeof engine.sync>>>(port, "/api/sync", {})
+        : await engine.sync();
       if (flags["json"]) {
         process.stdout.write(`${JSON.stringify(res, null, 2)}\n`);
         if (res.error) process.exitCode = 1;
@@ -372,12 +434,15 @@ async function main(): Promise<void> {
       if (sub === "list") {
         const { skills } = engine.getSkillsOverview();
         if (skills.length === 0) {
-          process.stdout.write("No local skills discovered.\n");
+          process.stdout.write("No local or synced skills discovered.\n");
           return;
         }
         for (const skill of skills) {
-          const locs = Object.keys(skill.installations).join(", ");
-          process.stdout.write(`- ${skill.name.padEnd(24)} [${skill.state}] (${locs})\n`);
+          const locs = Object.keys(skill.installations).join(", ") || "cloud-only";
+          const tags: string[] = [skill.state];
+          if (skill.cloudSynced) tags.push("cloud");
+          if (skill.systemLinked) tags.push("system");
+          process.stdout.write(`- ${skill.name.padEnd(24)} [${tags.join(", ")}] (${locs})\n`);
         }
         return;
       }
@@ -402,6 +467,124 @@ async function main(): Promise<void> {
         process.stdout.write(
           `Synced local skill '${name}' -> ${res.updatedLocations.join(", ") || "already up to date"}.\n`,
         );
+        return;
+      }
+      if (sub === "cloud") {
+        const action = positional[2] ?? "list";
+        if (action === "list") {
+          const synced = engine.listRepoSyncedSkills();
+          if (synced.length === 0) {
+            process.stdout.write("No skills enabled for cross-machine sync.\n");
+            return;
+          }
+          for (const skillName of synced) {
+            process.stdout.write(`- ${skillName}\n`);
+          }
+          return;
+        }
+        if (action === "enable") {
+          const name = positional[3];
+          if (!name) {
+            process.stderr.write("Usage: agent-files skills cloud enable <name> [--from <loc>]\n");
+            process.exitCode = 2;
+            return;
+          }
+          const fromLoc = stringFlag(flags, "from");
+          const port = engine.getConfig().port;
+          const useDaemon = !process.env["AGENT_FILES_HOME"] && (await isDaemonReachable(port));
+          if (useDaemon) {
+            const resp = await postDaemonJson<{
+              syncResult?: { pushed?: boolean; error?: string | null } | null;
+            }>(port, "/api/skills/cloud", {
+              skillName: name,
+              enabled: true,
+              sourceLocationId: fromLoc,
+              syncNow: true,
+            });
+            if (resp.syncResult?.error) {
+              process.stderr.write(
+                `Enabled cloud sync for '${name}', but push failed: ${resp.syncResult.error}\n`,
+              );
+              process.exitCode = 1;
+              return;
+            }
+            process.stdout.write(
+              `Enabled cross-machine sync for '${name}' (pushed=${Boolean(resp.syncResult?.pushed)}).\n`,
+            );
+            return;
+          }
+          const enabled = await engine.enableSkillCloudSync({
+            skillName: name,
+            sourceLocationId: fromLoc,
+          });
+          if (engine.getConfig().repository) {
+            const syncRes = await engine.sync();
+            if (syncRes.error) {
+              process.stderr.write(`Enabled cloud sync for '${name}', but push failed: ${syncRes.error}\n`);
+              process.exitCode = 1;
+              return;
+            }
+            process.stdout.write(
+              `Enabled cross-machine sync for '${name}' from ${enabled.sourceLocationId} (pushed=${syncRes.pushed}).\n`,
+            );
+          } else {
+            process.stdout.write(
+              `Enabled cross-machine sync for '${name}' from ${enabled.sourceLocationId} (connect a sync repo to push).\n`,
+            );
+          }
+          return;
+        }
+        if (action === "disable") {
+          const name = positional[3];
+          if (!name) {
+            process.stderr.write("Usage: agent-files skills cloud disable <name>\n");
+            process.exitCode = 2;
+            return;
+          }
+          const port = engine.getConfig().port;
+          const useDaemon = !process.env["AGENT_FILES_HOME"] && (await isDaemonReachable(port));
+          if (useDaemon) {
+            const resp = await postDaemonJson<{
+              syncResult?: { pushed?: boolean; error?: string | null } | null;
+            }>(port, "/api/skills/cloud", {
+              skillName: name,
+              enabled: false,
+              syncNow: true,
+            });
+            if (resp.syncResult?.error) {
+              process.stderr.write(
+                `Disabled cloud sync for '${name}', but push failed: ${resp.syncResult.error}\n`,
+              );
+              process.exitCode = 1;
+              return;
+            }
+            process.stdout.write(
+              `Disabled cross-machine sync for '${name}' (local files preserved, pushed=${Boolean(resp.syncResult?.pushed)}).\n`,
+            );
+            return;
+          }
+          engine.disableSkillCloudSync(name);
+          if (engine.getConfig().repository) {
+            const syncRes = await engine.sync();
+            if (syncRes.error) {
+              process.stderr.write(`Disabled cloud sync for '${name}', but push failed: ${syncRes.error}\n`);
+              process.exitCode = 1;
+              return;
+            }
+            process.stdout.write(
+              `Disabled cross-machine sync for '${name}' (local files preserved, pushed=${syncRes.pushed}).\n`,
+            );
+          } else {
+            process.stdout.write(
+              `Disabled cross-machine sync for '${name}' (local files preserved).\n`,
+            );
+          }
+          return;
+        }
+        process.stderr.write(
+          `Unknown skills cloud subcommand: ${action}\nUsage: agent-files skills cloud <list|enable|disable> [name] [--from <loc>]\n`,
+        );
+        process.exitCode = 2;
         return;
       }
       process.stderr.write(`Unknown skills subcommand: ${sub}\n`);

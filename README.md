@@ -1,6 +1,6 @@
 # Agent Files
 
-Cross-platform (**macOS + Linux**) background daemon, CLI, and local Web UI to synchronize AI coding-agent instruction files across agents and computers via a private Git repository.
+Cross-platform (**macOS + Linux**) background daemon, CLI, and local Web UI to synchronize AI coding-agent instruction files and opt-in skills across agents and computers via a private Git repository.
 
 Manages **Claude Code**, **Codex**, **Antigravity**, **Factory**, **Cursor**, **Warp**, **Grok Build**, **OpenCode**, and custom user-defined agents (`~/.config/agent-files/agents.json`).
 
@@ -23,14 +23,18 @@ agent-files-sync/
 │       ├── meta.json           # Normalized git remote key for auto-linking across machines
 │       ├── base.md
 │       └── overrides/
+├── skills/                     # Opt-in cross-machine synced skills
+│   └── <skill-name>/
+│       └── SKILL.md
 └── rendered/                   # Plain Markdown exports for browsing on GitHub
 ```
 
 - **Rendered files stay plain Markdown**: `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, `~/.gemini/config/AGENTS.md` (preserving `~/.gemini/GEMINI.md` symlinks), `~/.factory/AGENTS.md`, and project `AGENTS.md` / `CLAUDE.md`.
 - **Always-on background sync**: runs via `launchd` on macOS and `systemd --user` on Linux (including Omarchy). Syncs even when no browser tab or window is open.
 - **External edits work naturally**: editing a file in VS Code, Neovim, or via an AI agent is detected automatically, reverse-projected into `base.md` or `overrides/<agent>.md`, propagated to other agents, and synced to Git.
-- **3-way line merge & isolated conflicts**: concurrent edits to different agents or non-overlapping lines merge cleanly. True overlapping edits create an isolated per-hunk conflict without freezing unrelated workspaces.
-- **Private & minimal**: only instruction templates, rendered exports, and portable project remote keys are pushed. Skills, local paths, and credentials stay strictly local.
+- **Opt-in cross-machine skills**: enable cloud sync per skill (`agent-files skills cloud enable <name>` or the Web UI toggle) to sync it to `~/.agents/skills/<name>` and link it into installed agents (including Antigravity `~/.gemini/config/skills` and T3 Code provider paths) while keeping OS-specific system skills local.
+- **3-way line merge & isolated conflicts**: concurrent edits to different agents, skills, or non-overlapping lines merge cleanly. True overlapping edits create an isolated per-hunk conflict without freezing unrelated workspaces.
+- **Private & minimal**: only instruction templates, rendered exports, portable project remote keys, and explicitly opted-in skills are pushed. Local paths, credentials, and ignored cache/vendor files stay strictly local.
 
 ## Install (macOS & Linux / Omarchy)
 
@@ -65,6 +69,11 @@ agent-files ui
 
 # Auto-discover local project clones matching synced repos
 agent-files projects scan
+
+# Enable cross-machine sync for a skill (syncs via private repo to all computers)
+agent-files skills cloud enable mysquad
+agent-files skills cloud list
+agent-files skills cloud disable mysquad
 ```
 
 ## Development

@@ -1,10 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { isAgentInstalled, resolveSkillsDirectory } from "./agents.js";
+import {
+  isAgentInstalled,
+  resolveCompanionSkillsDirectories,
+  resolveSkillsDirectory,
+} from "./agents.js";
 import { ensureDir, isErrnoException, sha256 } from "./paths.js";
 import type {
   AgentDefinition,
+  ConflictRecord,
   SkillInstallationInfo,
   SkillLocationInfo,
   SkillRecordInfo,
@@ -12,6 +17,7 @@ import type {
 } from "./types.js";
 
 export const SHARED_SKILL_LOCATION_ID = "shared";
+export const MAX_SYNCED_SKILL_FILE_BYTES = 10 * 1024 * 1024;
 
 export const IGNORED_SKILL_NAMES: ReadonlySet<string> = new Set([
   ".DS_Store",
@@ -27,26 +33,51 @@ function compareAscii(a: string, b: string): number {
   return 0;
 }
 
-function isIgnoredEntry(name: string): boolean {
+export function isIgnoredSkillEntry(name: string): boolean {
   return IGNORED_SKILL_NAMES.has(name) || name.startsWith(".agent-files-");
 }
 
-function validateSkillName(skillName: string): void {
-  if (
+function isIgnoredEntry(name: string): boolean {
+  return isIgnoredSkillEntry(name);
+}
+
+export function isSkillNameValid(skillName: string): boolean {
+  return !(
     !skillName ||
     skillName === "." ||
     skillName === ".." ||
+    skillName.startsWith(".") ||
     skillName.includes("/") ||
     skillName.includes("\\") ||
     skillName.includes("\0")
-  ) {
+  );
+}
+
+export function validateSkillName(skillName: string): void {
+  if (!isSkillNameValid(skillName)) {
     throw new Error(`Invalid skill name: ${skillName}`);
+  }
+}
+
+export function isPathInsideRoot(rootRealPath: string, candidateRealPath: string): boolean {
+  const rel = path.relative(rootRealPath, candidateRealPath);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function resolveInsideSkillRoot(rootRealPath: string, absPath: string): string | null {
+  try {
+    const resolved = fs.realpathSync(absPath);
+    if (!isPathInsideRoot(rootRealPath, resolved)) {
+      return null;
+    }
+    return resolved;
+  } catch {
+    return null;
   }
 }
 
 /**
  * Returns all local skill locations for the agent registry plus the shared ~/.agents/skills folder.
- * Skills are strictly local and never uploaded to GitHub.
  */
 export function getSkillLocations(
   registry: AgentDefinition[],
@@ -57,12 +88,17 @@ export function getSkillLocations(
   for (const agent of registry) {
     const dir = resolveSkillsDirectory(agent, homeDir);
     if (!dir) continue;
+    const companionDirectories = resolveCompanionSkillsDirectories(agent, homeDir);
     locations.push({
       id: agent.key,
       title: agent.title,
       directory: dir,
+      companionDirectories,
       agentKey: agent.key,
-      available: isAgentInstalled(agent, homeDir) || fs.existsSync(dir),
+      available:
+        isAgentInstalled(agent, homeDir) ||
+        fs.existsSync(dir) ||
+        companionDirectories.some((comp) => fs.existsSync(comp)),
     });
   }
 
@@ -70,6 +106,7 @@ export function getSkillLocations(
     id: SHARED_SKILL_LOCATION_ID,
     title: "Shared",
     directory: path.join(homeDir, ".agents", "skills"),
+    companionDirectories: [],
     agentKey: null,
     available: true,
   });
@@ -253,15 +290,23 @@ function foldYamlLines(lines: string[]): string {
   return out.join("");
 }
 
-interface ScannedDirectoryDigest {
+export interface ScannedDirectoryDigest {
   digest: string;
   fileDigests: Record<string, string>;
   modifiedAt: string | null;
 }
 
-function hashSkillDirectory(rootRealPath: string): ScannedDirectoryDigest {
+export interface SkillTreeFile {
+  relPath: string;
+  data: Buffer;
+  mode: number;
+  digest: string;
+}
+
+export function hashSkillDirectory(rootRealPath: string): ScannedDirectoryDigest {
+  const canonicalRoot = fs.realpathSync(rootRealPath);
   const fileDigests: Record<string, string> = {};
-  const visitedDirs = new Set<string>([rootRealPath]);
+  const visitedDirs = new Set<string>([canonicalRoot]);
   let latestMtimeMs = 0;
 
   function walk(currentDir: string, relPrefix: string): void {
@@ -279,26 +324,25 @@ function hashSkillDirectory(rootRealPath: string): ScannedDirectoryDigest {
       const absPath = path.join(currentDir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
 
+      const resolvedEntry = resolveInsideSkillRoot(canonicalRoot, absPath);
+      if (!resolvedEntry) {
+        // Ignore broken symlinks or symlinks escaping outside the skill root.
+        continue;
+      }
+
       let stat: fs.Stats;
       try {
-        stat = fs.statSync(absPath);
+        stat = fs.statSync(resolvedEntry);
       } catch {
-        // Ignore broken symlinks or unreadable entries.
         continue;
       }
 
       if (stat.isDirectory()) {
-        let realSubDir: string;
-        try {
-          realSubDir = fs.realpathSync(absPath);
-        } catch {
-          continue;
-        }
-        if (visitedDirs.has(realSubDir)) continue;
-        visitedDirs.add(realSubDir);
-        walk(absPath, relPath);
+        if (visitedDirs.has(resolvedEntry)) continue;
+        visitedDirs.add(resolvedEntry);
+        walk(resolvedEntry, relPath);
       } else if (stat.isFile()) {
-        const data = fs.readFileSync(absPath);
+        const data = fs.readFileSync(resolvedEntry);
         fileDigests[relPath] = sha256(data);
         if (stat.mtimeMs > latestMtimeMs) {
           latestMtimeMs = stat.mtimeMs;
@@ -307,7 +351,7 @@ function hashSkillDirectory(rootRealPath: string): ScannedDirectoryDigest {
     }
   }
 
-  walk(rootRealPath, "");
+  walk(canonicalRoot, "");
 
   const sortedKeys = Object.keys(fileDigests).sort(compareAscii);
   const manifest = sortedKeys.map((rel) => `${rel}\0${fileDigests[rel] ?? ""}\n`).join("");
@@ -318,21 +362,130 @@ function hashSkillDirectory(rootRealPath: string): ScannedDirectoryDigest {
 }
 
 /**
+ * Reads all non-ignored files inside a skill directory (skipping symlinks that escape the skill root).
+ */
+export function readSkillTreeFiles(
+  rootRealPath: string,
+  options?: { maxFileBytes?: number },
+): Map<string, SkillTreeFile> {
+  const canonicalRoot = fs.realpathSync(rootRealPath);
+  const files = new Map<string, SkillTreeFile>();
+  const visitedDirs = new Set<string>([canonicalRoot]);
+
+  function walk(currentDir: string, relPrefix: string): void {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => compareAscii(a.name, b.name));
+
+    for (const entry of entries) {
+      if (isIgnoredEntry(entry.name)) continue;
+
+      const absPath = path.join(currentDir, entry.name);
+      const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+
+      const resolvedEntry = resolveInsideSkillRoot(canonicalRoot, absPath);
+      if (!resolvedEntry) continue;
+
+      let stat: fs.Stats;
+      try {
+        stat = fs.statSync(resolvedEntry);
+      } catch {
+        continue;
+      }
+
+      if (stat.isDirectory()) {
+        if (visitedDirs.has(resolvedEntry)) continue;
+        visitedDirs.add(resolvedEntry);
+        walk(resolvedEntry, relPath);
+      } else if (stat.isFile()) {
+        if (options?.maxFileBytes !== undefined && stat.size > options.maxFileBytes) {
+          throw new Error(
+            `Skill file "${relPath}" exceeds the maximum sync size limit (${Math.round(options.maxFileBytes / (1024 * 1024))} MB).`,
+          );
+        }
+        const data = fs.readFileSync(resolvedEntry);
+        files.set(relPath, {
+          relPath,
+          data,
+          mode: stat.mode & 0o777,
+          digest: sha256(data),
+        });
+      }
+    }
+  }
+
+  walk(canonicalRoot, "");
+  return files;
+}
+
+/**
+ * Returns the skill root directory plus all non-ignored nested subdirectories for non-recursive watching.
+ */
+export function listSkillSubdirectories(rootDir: string): string[] {
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = fs.realpathSync(rootDir);
+  } catch {
+    return [];
+  }
+  const visited = new Set<string>([canonicalRoot]);
+  const out: string[] = [canonicalRoot];
+
+  function walk(currentDir: string): void {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => compareAscii(a.name, b.name));
+    for (const entry of entries) {
+      if (isIgnoredEntry(entry.name)) continue;
+      const absPath = path.join(currentDir, entry.name);
+      const resolved = resolveInsideSkillRoot(canonicalRoot, absPath);
+      if (!resolved) continue;
+      try {
+        if (!fs.statSync(resolved).isDirectory()) continue;
+      } catch {
+        continue;
+      }
+      if (visited.has(resolved)) continue;
+      visited.add(resolved);
+      out.push(resolved);
+      walk(resolved);
+    }
+  }
+
+  walk(canonicalRoot);
+  return out;
+}
+
+/**
  * Reads the SKILL.md document from a resolved skill directory.
  */
 export function readSkillDocument(resolvedDir: string): string {
   return fs.readFileSync(path.join(resolvedDir, "SKILL.md"), "utf8");
 }
 
+export interface ScanSkillsOptions {
+  syncedSkills?: Map<string, { digest: string; summary: string }>;
+  skillConflicts?: ConflictRecord[];
+}
+
 /**
  * Scans all provided skill locations (1-level subdirectories containing SKILL.md)
- * and computes digests, descriptions, and sync state across installed agents.
+ * and computes digests, descriptions, cloud sync status, and sync state across installed agents.
  */
 export function scanSkills(
   locations: SkillLocationInfo[],
   registry: AgentDefinition[],
   homeDir: string,
   trackedSkills: TrackedSkillConfig[],
+  options?: ScanSkillsOptions,
 ): SkillRecordInfo[] {
   const bySkill = new Map<
     string,
@@ -342,13 +495,21 @@ export function scanSkills(
     }
   >();
 
-  for (const location of locations) {
+  const homeRealPath = (() => {
+    try {
+      return fs.realpathSync(homeDir);
+    } catch {
+      return path.resolve(homeDir);
+    }
+  })();
+
+  const scanDirectoryForLocation = (locationId: string, directory: string): void => {
     let entries: fs.Dirent[];
     try {
-      entries = fs.readdirSync(location.directory, { withFileTypes: true });
+      entries = fs.readdirSync(directory, { withFileTypes: true });
     } catch (err: unknown) {
       if (isErrnoException(err) && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
-        continue;
+        return;
       }
       throw err;
     }
@@ -356,9 +517,15 @@ export function scanSkills(
     entries.sort((a, b) => compareAscii(a.name, b.name));
 
     for (const entry of entries) {
-      if (isIgnoredEntry(entry.name)) continue;
+      if (isIgnoredEntry(entry.name) || !isSkillNameValid(entry.name)) continue;
 
-      const entryPath = path.join(location.directory, entry.name);
+      const existingRecord = bySkill.get(entry.name);
+      if (existingRecord?.installations[locationId]) {
+        // Primary directory already registered this skill for this location.
+        continue;
+      }
+
+      const entryPath = path.join(directory, entry.name);
       let lstat: fs.Stats;
       try {
         lstat = fs.lstatSync(entryPath);
@@ -404,8 +571,8 @@ export function scanSkills(
         }
       }
 
-      record.installations[location.id] = {
-        locationId: location.id,
+      record.installations[locationId] = {
+        locationId,
         path: entryPath,
         resolvedPath,
         isSymlink,
@@ -413,6 +580,24 @@ export function scanSkills(
         fileDigests,
         modifiedAt,
       };
+    }
+  };
+
+  for (const location of locations) {
+    scanDirectoryForLocation(location.id, location.directory);
+    for (const compDir of location.companionDirectories ?? []) {
+      scanDirectoryForLocation(location.id, compDir);
+    }
+  }
+
+  // Include cloud-synced skills that exist in the sync repository even if not installed locally yet.
+  if (options?.syncedSkills) {
+    for (const [name, meta] of options.syncedSkills.entries()) {
+      if (!bySkill.has(name)) {
+        bySkill.set(name, { installations: {}, summary: meta.summary });
+      } else if (!bySkill.get(name)!.summary && meta.summary) {
+        bySkill.get(name)!.summary = meta.summary;
+      }
     }
   }
 
@@ -439,10 +624,21 @@ export function scanSkills(
 
     const trackedConfig = trackedMap.get(name);
     const tracked = trackedConfig !== undefined;
+    const cloudMeta = options?.syncedSkills?.get(name);
+    const cloudSynced = cloudMeta !== undefined;
+    const cloudDigest = cloudMeta?.digest ?? null;
+    const systemLinked =
+      allInstallations.length > 0 &&
+      allInstallations.every((inst) => !isPathInsideRoot(homeRealPath, inst.resolvedPath));
+    const conflicts = (options?.skillConflicts ?? []).filter(
+      (c) => c.workspaceId === `skill:${name}`,
+    );
 
     let state: SkillRecordInfo["state"] = "synchronized";
 
-    if (trackedConfig && variantCount > 1) {
+    if (conflicts.length > 0) {
+      state = "conflict";
+    } else if (trackedConfig && variantCount > 1) {
       const relevant =
         trackedConfig.locationIds.length > 0
           ? trackedConfig.locationIds
@@ -460,6 +656,10 @@ export function scanSkills(
         state = "differs";
       }
     } else if (variantCount > 1) {
+      state = "differs";
+    } else if (allInstallations.length === 0) {
+      state = "missing";
+    } else if (cloudSynced && cloudDigest && !distinctDigests.has(cloudDigest)) {
       state = "differs";
     } else {
       const installedLocationIds = new Set(Object.keys(installations));
@@ -484,6 +684,10 @@ export function scanSkills(
       installations,
       variantCount,
       tracked,
+      cloudSynced,
+      cloudDigest,
+      systemLinked,
+      conflicts,
       state,
     });
   }
@@ -491,7 +695,7 @@ export function scanSkills(
   return results;
 }
 
-function atomicWriteBuffer(targetPath: string, data: Buffer, mode: number): void {
+export function atomicWriteBuffer(targetPath: string, data: Buffer, mode: number): void {
   const dir = path.dirname(targetPath);
   ensureDir(dir);
   const tmpName = `.agent-files-${process.pid}-${crypto.randomBytes(6).toString("hex")}.tmp`;
@@ -558,7 +762,7 @@ function copyDirectoryRecursive(srcDir: string, destDir: string): void {
   walk(srcDir, destDir);
 }
 
-function backupSkillDirectory(
+export function backupSkillDirectory(
   sourceDir: string,
   backupSubdir: string,
   retainedBackups: number,
@@ -587,12 +791,17 @@ function backupSkillDirectory(
   return backupPath;
 }
 
-function mirrorSkillDirectory(sourceRealDir: string, targetRealDir: string): void {
+export function mirrorSkillDirectory(
+  sourceRealDir: string,
+  targetRealDir: string,
+  options?: { maxFileBytes?: number },
+): void {
+  const canonicalSource = fs.realpathSync(sourceRealDir);
   ensureDir(targetRealDir);
 
   const sourceFiles = new Map<string, { absPath: string; mode: number }>();
   const sourceDirs = new Set<string>([""]);
-  const visitedSrc = new Set<string>([sourceRealDir]);
+  const visitedSrc = new Set<string>([canonicalSource]);
 
   function collectSource(currentDir: string, relPrefix: string): void {
     const entries = fs.readdirSync(currentDir, { withFileTypes: true });
@@ -600,30 +809,31 @@ function mirrorSkillDirectory(sourceRealDir: string, targetRealDir: string): voi
       if (isIgnoredEntry(entry.name)) continue;
       const absPath = path.join(currentDir, entry.name);
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+      const resolvedEntry = resolveInsideSkillRoot(canonicalSource, absPath);
+      if (!resolvedEntry) continue;
       let stat: fs.Stats;
       try {
-        stat = fs.statSync(absPath);
+        stat = fs.statSync(resolvedEntry);
       } catch {
         continue;
       }
       if (stat.isDirectory()) {
-        let realSub: string;
-        try {
-          realSub = fs.realpathSync(absPath);
-        } catch {
-          continue;
-        }
-        if (visitedSrc.has(realSub)) continue;
-        visitedSrc.add(realSub);
+        if (visitedSrc.has(resolvedEntry)) continue;
+        visitedSrc.add(resolvedEntry);
         sourceDirs.add(relPath);
-        collectSource(absPath, relPath);
+        collectSource(resolvedEntry, relPath);
       } else if (stat.isFile()) {
-        sourceFiles.set(relPath, { absPath, mode: stat.mode & 0o777 });
+        if (options?.maxFileBytes !== undefined && stat.size > options.maxFileBytes) {
+          throw new Error(
+            `Skill file "${relPath}" exceeds the maximum sync size limit (${Math.round(options.maxFileBytes / (1024 * 1024))} MB).`,
+          );
+        }
+        sourceFiles.set(relPath, { absPath: resolvedEntry, mode: stat.mode & 0o777 });
       }
     }
   }
 
-  collectSource(sourceRealDir, "");
+  collectSource(canonicalSource, "");
 
   // Write/update all files from source atomically, preserving POSIX permissions.
   for (const [relPath, meta] of sourceFiles) {
@@ -674,6 +884,49 @@ function mirrorSkillDirectory(sourceRealDir: string, targetRealDir: string): voi
   pruneTarget(targetRealDir, "");
 }
 
+/**
+ * Ensures `linkPath` is a symlink pointing to `targetDir` when `linkPath` is absent or dangling.
+ * Never overwrites an existing real directory/file or an active symlink pointing elsewhere.
+ */
+export function ensureSkillSymlink(
+  linkPath: string,
+  targetDir: string,
+): "created" | "already-linked" | "exists-real" {
+  const canonicalTarget = (() => {
+    try {
+      return fs.realpathSync(targetDir);
+    } catch {
+      return path.resolve(targetDir);
+    }
+  })();
+
+  try {
+    const lstat = fs.lstatSync(linkPath);
+    if (lstat.isSymbolicLink()) {
+      try {
+        const resolved = fs.realpathSync(linkPath);
+        if (resolved === canonicalTarget) {
+          return "already-linked";
+        }
+        return "exists-real";
+      } catch {
+        // Dangling symlink: safely replace with a symlink pointing to targetDir.
+        fs.unlinkSync(linkPath);
+      }
+    } else {
+      return "exists-real";
+    }
+  } catch (err: unknown) {
+    if (!isErrnoException(err) || err.code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  ensureDir(path.dirname(linkPath));
+  fs.symlinkSync(targetDir, linkPath);
+  return "created";
+}
+
 export interface SyncSkillArgs {
   skillName: string;
   sourceLocationId: string;
@@ -708,7 +961,13 @@ export function syncSkill(args: SyncSkillArgs): SyncSkillResult {
     throw new Error(`Unknown source skill location: ${args.sourceLocationId}`);
   }
 
-  const sourceSkillPath = path.join(sourceLoc.directory, args.skillName);
+  const sourceSkillCandidates = [
+    path.join(sourceLoc.directory, args.skillName),
+    ...(sourceLoc.companionDirectories ?? []).map((dir) => path.join(dir, args.skillName)),
+  ];
+  const sourceSkillPath =
+    sourceSkillCandidates.find((candidate) => fs.existsSync(candidate)) ??
+    sourceSkillCandidates[0]!;
   let sourceRealPath: string;
   try {
     sourceRealPath = fs.realpathSync(sourceSkillPath);
@@ -804,7 +1063,11 @@ export function syncSkill(args: SyncSkillArgs): SyncSkillResult {
     }
 
     mirrorSkillDirectory(sourceRealPath, targetDestDir);
-    seenRealPaths.add(fs.realpathSync(targetDestDir));
+    const syncedRealDest = fs.realpathSync(targetDestDir);
+    seenRealPaths.add(syncedRealDest);
+    for (const compDir of targetLoc.companionDirectories ?? []) {
+      ensureSkillSymlink(path.join(compDir, args.skillName), syncedRealDest);
+    }
     updatedLocations.push(targetId);
   }
 

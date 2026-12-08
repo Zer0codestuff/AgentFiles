@@ -634,6 +634,61 @@ export async function readFileAtRef(
 }
 
 /**
+ * Reads raw file bytes from a Git ref (`<ref>:<repoPath>`), or returns null if absent.
+ * Safe for binary assets as well as UTF-8 text files.
+ */
+export async function readBufferAtRef(
+  repoDir: string,
+  ref: string,
+  repoPath: string,
+): Promise<Buffer | null> {
+  const cleanPath = repoPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+  try {
+    const { stdout } = await execFileAsync("git", ["show", `${ref}:${cleanPath}`], {
+      cwd: repoDir,
+      timeout: DEFAULT_GIT_TIMEOUT_MS,
+      maxBuffer: MAX_BUFFER_BYTES,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      encoding: "buffer",
+    });
+    return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Returns the POSIX file mode (0o755 or 0o644) of a tracked file at `ref`, or null if absent.
+ */
+export async function getFileModeAtRef(
+  repoDir: string,
+  ref: string,
+  repoPath: string,
+): Promise<number | null> {
+  const cleanPath = repoPath.replace(/\\/g, "/").replace(/^\.\//, "").replace(/^\/+/, "");
+  const res = await runGit(repoDir, ["ls-tree", "-z", ref, "--", cleanPath], {
+    allowFailure: true,
+  });
+  if (res.exitCode !== 0 || !res.stdout) return null;
+  const firstEntry = res.stdout.split("\0")[0] ?? "";
+  const modeStr = firstEntry.split(/\s+/)[0] ?? "";
+  if (modeStr === "100755") return 0o755;
+  if (modeStr === "100644") return 0o644;
+  return null;
+}
+
+/**
+ * Heuristic check matching Git's binary detection (NUL byte within the first 8 KiB).
+ */
+export function isBinaryBuffer(buf: Buffer): boolean {
+  const limit = Math.min(buf.length, 8192);
+  for (let i = 0; i < limit; i += 1) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+/**
  * Lists all tracked repository-relative file paths at `ref`.
  */
 export async function listFilesAtRef(repoDir: string, ref: string): Promise<string[]> {
@@ -710,7 +765,9 @@ export async function pushOrigin(
 
   const combined = `${res.stderr}\n${res.stdout}`;
   const nonFastForward =
-    /non-fast-forward|fetch first|updates were rejected|\[rejected\]/i.test(combined);
+    /non-fast-forward|fetch first|updates were rejected|\[rejected\]|\[remote rejected\]|cannot lock ref/i.test(
+      combined,
+    );
 
   return {
     ok: false,

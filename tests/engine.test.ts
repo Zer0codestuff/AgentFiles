@@ -358,4 +358,244 @@ describe("SyncEngine end-to-end two-computer sync", () => {
     const factoryBackups = fs.readdirSync(path.join(engine.paths.backupsDir, "global", "factory"));
     assert.ok(factoryBackups.length >= 1);
   });
+
+  it("syncs opt-in skills across computers with executable scripts, binary assets, and Antigravity/T3 links", async () => {
+    const bare = await makeBareRemote();
+    const homeA = makeTempDir("af-skillA-");
+    const homeB = makeTempDir("af-skillB-");
+    const systemDir = makeTempDir("af-sys-");
+
+    await seedComputerA(homeA);
+
+    // Create a user skill in shared ~/.agents/skills/mysquad with an executable script and a binary PNG header.
+    const skillDirA = path.join(homeA, ".agents", "skills", "mysquad");
+    ensureDir(path.join(skillDirA, "scripts"));
+    ensureDir(path.join(skillDirA, "assets"));
+    fs.writeFileSync(
+      path.join(skillDirA, "SKILL.md"),
+      "---\nname: mysquad\ndescription: Orchestrate squad models\n---\n\n# MySquad\n\n- Line A\n- Line B\n",
+      "utf8",
+    );
+    const scriptA = path.join(skillDirA, "scripts", "check.sh");
+    fs.writeFileSync(scriptA, "#!/bin/sh\necho ok\n", "utf8");
+    fs.chmodSync(scriptA, 0o755);
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01, 0x02]);
+    fs.writeFileSync(path.join(skillDirA, "assets", "icon.png"), pngBytes);
+
+    // Also add an OS-external symlink skill (like /usr/share/omarchy/...) that must stay local unless opted in.
+    const sysSkill = path.join(systemDir, "os-only");
+    ensureDir(sysSkill);
+    fs.writeFileSync(path.join(sysSkill, "SKILL.md"), "---\nname: os-only\ndescription: OS skill\n---\n", "utf8");
+    fs.symlinkSync(sysSkill, path.join(homeA, ".agents", "skills", "os-only"));
+
+    // Computer B has Claude, Codex, Antigravity (+ legacy .gemini/skills + a T3 Code Antigravity provider dir).
+    ensureDir(path.join(homeB, ".claude"));
+    ensureDir(path.join(homeB, ".codex"));
+    ensureDir(path.join(homeB, ".gemini", "skills"));
+    const t3ProviderConfigB = path.join(
+      homeB,
+      ".t3",
+      "userdata",
+      "providers",
+      "antigravity",
+      "prov-1",
+      "config",
+    );
+    ensureDir(t3ProviderConfigB);
+
+    const engineA = new SyncEngine({ homeDir: homeA });
+    await engineA.connect(bare, "main");
+
+    // Verify os-only is flagged as systemLinked and not synced automatically.
+    const overviewBefore = engineA.getSkillsOverview();
+    const osSkillRec = overviewBefore.skills.find((s) => s.name === "os-only");
+    assert.equal(osSkillRec?.systemLinked, true);
+    assert.equal(osSkillRec?.cloudSynced, false);
+
+    // Enable cross-machine sync ONLY for mysquad and push.
+    await engineA.enableSkillCloudSync({ skillName: "mysquad" });
+    const pushRes = await engineA.sync();
+    assert.equal(pushRes.error, null);
+    assert.equal(pushRes.pushed, true);
+
+    const headFiles = await listFilesAtRef(engineA.paths.repoDir, "HEAD");
+    assert.ok(headFiles.includes("skills/mysquad/SKILL.md"));
+    assert.ok(headFiles.includes("skills/mysquad/scripts/check.sh"));
+    assert.ok(headFiles.includes("skills/mysquad/assets/icon.png"));
+    assert.equal(headFiles.some((f) => f.includes("os-only")), false);
+
+    // Computer B connects and receives mysquad across ~/.agents/skills and all installed agents.
+    const engineB = new SyncEngine({ homeDir: homeB });
+    const connectB = await engineB.connect(bare, "main");
+    assert.equal(connectB.error, null);
+    assert.equal(connectB.conflicts.length, 0);
+
+    const sharedB = path.join(homeB, ".agents", "skills", "mysquad");
+    assert.ok(fs.readFileSync(path.join(sharedB, "SKILL.md"), "utf8").includes("# MySquad"));
+    assert.deepEqual(fs.readFileSync(path.join(sharedB, "assets", "icon.png")), pngBytes);
+    assert.equal(fs.statSync(path.join(sharedB, "scripts", "check.sh")).mode & 0o111, 0o111);
+
+    // Verify symlinks created for Claude, Codex, Antigravity (~/.gemini/config/skills), legacy .gemini/skills, and T3 provider.
+    for (const linkPath of [
+      path.join(homeB, ".claude", "skills", "mysquad"),
+      path.join(homeB, ".codex", "skills", "mysquad"),
+      path.join(homeB, ".gemini", "config", "skills", "mysquad"),
+      path.join(homeB, ".gemini", "skills", "mysquad"),
+      path.join(t3ProviderConfigB, "skills", "mysquad"),
+    ]) {
+      assert.equal(fs.lstatSync(linkPath).isSymbolicLink(), true, `Expected symlink at ${linkPath}`);
+      assert.equal(fs.realpathSync(linkPath), fs.realpathSync(sharedB));
+    }
+  });
+
+  it("auto-ingests skill edits, 3-way merges non-overlapping edits, isolates conflicts, and preserves local files on disable", async () => {
+    const bare = await makeBareRemote();
+    const homeA = makeTempDir("af-skmergeA-");
+    const homeB = makeTempDir("af-skmergeB-");
+    await seedComputerA(homeA);
+    ensureDir(path.join(homeB, ".codex"));
+    ensureDir(path.join(homeB, ".claude"));
+
+    const skillDirA = path.join(homeA, ".agents", "skills", "mysquad");
+    ensureDir(skillDirA);
+    fs.writeFileSync(
+      path.join(skillDirA, "SKILL.md"),
+      "---\nname: mysquad\ndescription: Squad\n---\n\n# MySquad\n\n- Top rule\n- Middle rule\n- Bottom rule\n",
+      "utf8",
+    );
+
+    const engineA = new SyncEngine({ homeDir: homeA });
+    await engineA.connect(bare, "main");
+    await engineA.enableSkillCloudSync({ skillName: "mysquad" });
+    await engineA.sync();
+
+    const engineB = new SyncEngine({ homeDir: homeB });
+    await engineB.connect(bare, "main");
+
+    // Non-overlapping concurrent edits to mysquad/SKILL.md on A (via Claude symlink) and B (via Codex symlink).
+    const claudeDocA = path.join(homeA, ".claude", "skills", "mysquad", "SKILL.md");
+    fs.writeFileSync(
+      claudeDocA,
+      fs.readFileSync(claudeDocA, "utf8").replace("- Top rule", "- Top rule (edited A)"),
+      "utf8",
+    );
+    const codexDocB = path.join(homeB, ".codex", "skills", "mysquad", "SKILL.md");
+    fs.writeFileSync(
+      codexDocB,
+      fs.readFileSync(codexDocB, "utf8").replace("- Bottom rule", "- Bottom rule (edited B)"),
+      "utf8",
+    );
+
+    const syncA1 = await engineA.sync();
+    assert.equal(syncA1.pushed, true);
+    assert.ok(syncA1.ingestedTargets.includes("skill:mysquad"));
+
+    const syncB1 = await engineB.sync();
+    assert.equal(syncB1.error, null);
+    assert.equal(syncB1.conflicts.length, 0);
+    assert.equal(syncB1.pushed, true);
+
+    const mergedB = fs.readFileSync(codexDocB, "utf8");
+    assert.ok(mergedB.includes("- Top rule (edited A)"));
+    assert.ok(mergedB.includes("- Bottom rule (edited B)"));
+
+    await engineA.sync();
+    assert.equal(fs.readFileSync(claudeDocA, "utf8"), mergedB);
+
+    // Overlapping conflict on Middle rule + independent global AGENTS.md edit on A.
+    fs.writeFileSync(
+      claudeDocA,
+      fs.readFileSync(claudeDocA, "utf8").replace("- Middle rule", "- Middle rule from A"),
+      "utf8",
+    );
+    const codexInstrA = path.join(homeA, ".codex", "AGENTS.md");
+    fs.writeFileSync(
+      codexInstrA,
+      fs.readFileSync(codexInstrA, "utf8").replace("- Never force push.", "- Never force push anywhere."),
+      "utf8",
+    );
+    await engineA.sync();
+
+    fs.writeFileSync(
+      codexDocB,
+      fs.readFileSync(codexDocB, "utf8").replace("- Middle rule", "- Middle rule from B"),
+      "utf8",
+    );
+    const conflictRes = await engineB.sync();
+    assert.equal(conflictRes.error, null);
+    assert.equal(conflictRes.conflicts.length, 1);
+    assert.equal(conflictRes.conflicts[0]?.workspaceId, "skill:mysquad");
+    assert.equal(conflictRes.conflicts[0]?.repoPath, "skills/mysquad/SKILL.md");
+
+    // Global instructions on B still updated despite the skill conflict!
+    assert.ok(
+      fs
+        .readFileSync(path.join(homeB, ".codex", "AGENTS.md"), "utf8")
+        .includes("- Never force push anywhere."),
+    );
+    // B's local skill was NOT silently overwritten while conflict is open.
+    assert.ok(fs.readFileSync(codexDocB, "utf8").includes("- Middle rule from B"));
+
+    // Resolve conflict choosing local (B), then sync back to A.
+    const resolved = await engineB.resolveConflict({
+      conflictId: conflictRes.conflicts[0]!.id,
+      mode: "local",
+    });
+    assert.equal(resolved.error, null);
+    assert.equal(resolved.conflicts.length, 0);
+
+    await engineA.sync();
+    assert.ok(fs.readFileSync(claudeDocA, "utf8").includes("- Middle rule from B"));
+
+    // Disabling cloud sync removes skills/mysquad from Git while preserving local files on both A and B.
+    engineA.disableSkillCloudSync("mysquad");
+    await engineA.sync();
+    const filesAfterDisable = await listFilesAtRef(engineA.paths.repoDir, "HEAD");
+    assert.equal(filesAfterDisable.some((f) => f.startsWith("skills/mysquad/")), false);
+    assert.equal(fs.existsSync(claudeDocA), true);
+
+    await engineB.sync();
+    assert.equal(fs.existsSync(codexDocB), true);
+    assert.equal(engineB.listRepoSyncedSkills().length, 0);
+  });
+
+  it("raises a conflict instead of overwriting a differing pre-existing local skill on first connect", async () => {
+    const bare = await makeBareRemote();
+    const homeA = makeTempDir("af-firstskillA-");
+    const homeB = makeTempDir("af-firstskillB-");
+    await seedComputerA(homeA);
+    ensureDir(path.join(homeB, ".claude"));
+
+    const skillDirA = path.join(homeA, ".agents", "skills", "mysquad");
+    ensureDir(skillDirA);
+    fs.writeFileSync(path.join(skillDirA, "SKILL.md"), "---\nname: mysquad\n---\n# Version A\n", "utf8");
+
+    const engineA = new SyncEngine({ homeDir: homeA });
+    await engineA.connect(bare, "main");
+    await engineA.enableSkillCloudSync({ skillName: "mysquad" });
+    await engineA.sync();
+
+    // Machine B already has a different mysquad before connecting!
+    const skillDirB = path.join(homeB, ".agents", "skills", "mysquad");
+    ensureDir(skillDirB);
+    fs.writeFileSync(path.join(skillDirB, "SKILL.md"), "---\nname: mysquad\n---\n# Version B\n", "utf8");
+
+    const engineB = new SyncEngine({ homeDir: homeB });
+    const resB = await engineB.connect(bare, "main");
+    assert.equal(resB.error, null);
+    assert.equal(resB.conflicts.length, 1);
+    assert.equal(resB.conflicts[0]?.workspaceId, "skill:mysquad");
+    // B's pre-existing copy was NOT clobbered!
+    assert.ok(fs.readFileSync(path.join(skillDirB, "SKILL.md"), "utf8").includes("# Version B"));
+
+    // Resolve choosing remote -> backs up Version B and applies Version A cleanly.
+    const resolved = await engineB.resolveConflict({
+      conflictId: resB.conflicts[0]!.id,
+      mode: "remote",
+    });
+    assert.equal(resolved.error, null);
+    assert.equal(resolved.conflicts.length, 0);
+    assert.ok(fs.readFileSync(path.join(skillDirB, "SKILL.md"), "utf8").includes("# Version A"));
+    assert.ok(fs.readdirSync(path.join(engineB.paths.skillBackupsDir, "mysquad", "shared")).length >= 1);
+  });
 });

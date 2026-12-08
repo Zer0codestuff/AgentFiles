@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveSymlinkTarget } from "./paths.js";
+import { isIgnoredSkillEntry } from "./skills.js";
 
 export interface FileWatcherOptions {
   debounceMs?: number;
@@ -16,6 +17,8 @@ interface DirWatchEntry {
   targetsByBasename: Map<string, Set<string>>;
   /** Child directory names being monitored so missing parent dirs attach automatically once created. */
   pendingChildDirs: Set<string>;
+  /** When true, any non-ignored file event inside this directory triggers onChange. */
+  watchAllFiles: boolean;
 }
 
 /**
@@ -32,6 +35,7 @@ export class FileWatcher {
   private readonly onError?: (error: Error, directory: string) => void;
 
   private watchedFiles: string[] = [];
+  private watchedDirectories: string[] = [];
   private readonly dirWatches = new Map<string, DirWatchEntry>();
   private readonly pendingChanges = new Set<string>();
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -93,6 +97,18 @@ export class FileWatcher {
     this.reconcileWatchers();
   }
 
+  /**
+   * Updates the set of directories monitored for any non-ignored file changes (e.g. synced skill dirs).
+   * Non-recursive: callers pass explicit subdirectories so macOS FSEvents and Linux inotify behave identically.
+   */
+  public updateWatchedDirectories(dirPaths: string[]): void {
+    if (this.closed) return;
+
+    const deduped = Array.from(new Set(dirPaths.map((p) => path.resolve(p)))).sort();
+    this.watchedDirectories = deduped;
+    this.reconcileWatchers();
+  }
+
   public getWatchedFiles(): string[] {
     return [...this.watchedFiles];
   }
@@ -129,16 +145,38 @@ export class FileWatcher {
 
     const desiredDirs = new Map<
       string,
-      { targetsByBasename: Map<string, Set<string>>; pendingChildDirs: Set<string> }
+      {
+        targetsByBasename: Map<string, Set<string>>;
+        pendingChildDirs: Set<string>;
+        watchAllFiles: boolean;
+      }
     >();
+
+    const getOrCreateBucket = (dir: string) => {
+      let bucket = desiredDirs.get(dir);
+      if (!bucket) {
+        bucket = { targetsByBasename: new Map(), pendingChildDirs: new Set(), watchAllFiles: false };
+        desiredDirs.set(dir, bucket);
+      }
+      return bucket;
+    };
+
+    const registerMissingDirAncestor = (dir: string): void => {
+      let child = dir;
+      let ancestor = path.dirname(child);
+      while (ancestor !== child && !fs.existsSync(ancestor)) {
+        child = ancestor;
+        ancestor = path.dirname(child);
+      }
+      if (ancestor !== child && fs.existsSync(ancestor)) {
+        const bucket = getOrCreateBucket(ancestor);
+        bucket.pendingChildDirs.add(path.basename(child));
+      }
+    };
 
     const registerDirTarget = (dir: string, basename: string, canonicalFile: string): void => {
       if (fs.existsSync(dir)) {
-        let bucket = desiredDirs.get(dir);
-        if (!bucket) {
-          bucket = { targetsByBasename: new Map(), pendingChildDirs: new Set() };
-          desiredDirs.set(dir, bucket);
-        }
+        const bucket = getOrCreateBucket(dir);
         let set = bucket.targetsByBasename.get(basename);
         if (!set) {
           set = new Set();
@@ -149,20 +187,7 @@ export class FileWatcher {
       }
 
       // Parent directory does not exist yet: watch the nearest existing ancestor for its creation.
-      let child = dir;
-      let ancestor = path.dirname(child);
-      while (ancestor !== child && !fs.existsSync(ancestor)) {
-        child = ancestor;
-        ancestor = path.dirname(child);
-      }
-      if (ancestor !== child && fs.existsSync(ancestor)) {
-        let bucket = desiredDirs.get(ancestor);
-        if (!bucket) {
-          bucket = { targetsByBasename: new Map(), pendingChildDirs: new Set() };
-          desiredDirs.set(ancestor, bucket);
-        }
-        bucket.pendingChildDirs.add(path.basename(child));
-      }
+      registerMissingDirAncestor(dir);
     };
 
     for (const filePath of this.watchedFiles) {
@@ -180,6 +205,15 @@ export class FileWatcher {
         }
       } catch {
         // Ignore broken/circular symlinks while scheduling watches.
+      }
+    }
+
+    for (const dirPath of this.watchedDirectories) {
+      if (fs.existsSync(dirPath)) {
+        const bucket = getOrCreateBucket(dirPath);
+        bucket.watchAllFiles = true;
+      } else {
+        registerMissingDirAncestor(dirPath);
       }
     }
 
@@ -201,6 +235,7 @@ export class FileWatcher {
       if (existing) {
         existing.targetsByBasename = spec.targetsByBasename;
         existing.pendingChildDirs = spec.pendingChildDirs;
+        existing.watchAllFiles = spec.watchAllFiles;
         continue;
       }
 
@@ -215,6 +250,7 @@ export class FileWatcher {
           watcher,
           targetsByBasename: spec.targetsByBasename,
           pendingChildDirs: spec.pendingChildDirs,
+          watchAllFiles: spec.watchAllFiles,
         });
       } catch (err) {
         this.handleWatchError(dir, err instanceof Error ? err : new Error(String(err)));
@@ -255,6 +291,14 @@ export class FileWatcher {
 
     if (this.isSuppressed()) {
       return;
+    }
+
+    if (entry.watchAllFiles) {
+      if (filename === null) {
+        this.queueChange(dir);
+      } else if (!isIgnoredSkillEntry(filename)) {
+        this.queueChange(path.join(dir, filename));
+      }
     }
 
     if (filename === null) {
